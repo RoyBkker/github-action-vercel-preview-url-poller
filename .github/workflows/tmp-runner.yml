@@ -1,0 +1,28 @@
+name: Temporary runner check
+on:
+  push:
+    branches: [feat/no-vercel-token]
+permissions:
+  contents: read
+  deployments: read
+  statuses: read
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - env:
+          INPUT_GITHUB_TOKEN: ${{ github.token }}
+          INPUT_MAX_TIMEOUT: 10
+          INPUT_POLLING_INTERVAL: 2
+          INPUT_DEPLOYMENT_READY_STATES: READY
+          INPUT_DEPLOYMENT_ERROR_STATES: ERROR,CANCELED,BLOCKED
+        run: |
+          look() { echo "RESULT $1 $3 $4"; echo "$5" > e.json; : > out; GITHUB_REPOSITORY=$1 GITHUB_SHA=$2 GITHUB_REF=$3 INPUT_VERCEL_PROJECT_NAME=$4 GITHUB_EVENT_PATH=e.json GITHUB_OUTPUT=out node dist/index.js | sed 's/^::error::/RESULT failed: /; s/^/RESULT /'; grep -A1 '^url' out | sed 's/^/RESULT /' || true; }
+          look dubinc/dub 0 refs/pull/1/merge '' '{"pull_request":{"head":{"sha":"f9dc7ffb516064ffe25b323d20f0d5aa0bd9cf97","ref":"x"}}}'
+          look vercel/ai 0 refs/pull/1/merge ai-sdk-docs '{"pull_request":{"head":{"sha":"fd9cab570914d2190ac684b2c94ab09303dfaa8c","ref":"x"}}}'
+          look vercel/ai 0 refs/pull/1/merge '' '{"pull_request":{"head":{"sha":"fd9cab570914d2190ac684b2c94ab09303dfaa8c","ref":"x"}}}'
+          look t3-oss/create-t3-app 3cd1c936ad1815ee381de82a787b54bd070587e7 refs/heads/main '' '{}'
+          look t3-oss/create-t3-app 3cd1c936ad1815ee381de82a787b54bd070587e7 refs/heads/other '' '{}'

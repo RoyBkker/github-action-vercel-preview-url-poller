@@ -2,7 +2,7 @@
 
 A GitHub Action that waits until Vercel has deployed the commit you are testing, then gives you its URL. Use it before Playwright, Cypress, Lighthouse or anything else that needs a live preview.
 
-If Vercel is connected to your GitHub repository, it works without a Vercel token or project ID.
+If Vercel is connected to your GitHub repository, it usually works without a Vercel token or project ID.
 
 ```yaml
 name: E2E
@@ -52,6 +52,7 @@ Without a token, the action reads the commit status and the deployment that Verc
 
 - your workflow runs `vercel deploy` itself, because those deployments are not posted to GitHub
 - the action times out and says that Vercel has not reported a URL to GitHub
+- it runs on pushes, and Vercel deploys production from a branch that is not your default branch on GitHub
 - you use `match_preview_url`, or the `branch_alias` output
 
 ```yaml
@@ -64,6 +65,8 @@ Without a token, the action reads the commit status and the deployment that Verc
 ```
 
 You create a token under [Account Settings, Tokens](https://vercel.com/account/tokens). The project ID is in the project's General settings, and the team ID is in the team's. Workflows that already pass a token keep working as they did.
+
+GitHub gives pull requests from forks and Dependabot an empty token, and the action then fails. To run on those too, remove both inputs.
 
 ## Protected previews
 
@@ -91,7 +94,7 @@ Playwright sends these headers with every request the page makes, including requ
 
 ## Several projects in one repository
 
-Each step waits for one Vercel project. If the repository has more than one, the action stops and lists their names until you choose with `vercel_project_name`. A matrix covers them all:
+Each step waits for one Vercel project. If the repository has more than one, the action stops and lists the names it has seen until you choose with `vercel_project_name`. A matrix covers them all:
 
 ```yaml
 strategy:
@@ -133,7 +136,7 @@ Two settings replace this lookup:
 - `match_preview_url` waits for one exact deployment. If your workflow runs `vercel deploy` itself, pass the URL that command prints.
 - The `SEARCH_BRANCH_NAME` environment variable looks at a branch: its latest commit, or with a Vercel token its newest deployment, whatever the commit.
 
-Pull requests never get a production deployment. Other runs prefer production if the commit has both.
+One commit can have both a preview and a production deployment, and GitHub does not say which branch they are for. Without a Vercel token, runs on your default branch therefore wait for production, and pull requests and other branches wait for a preview. A tag takes the newest of the two.
 
 ## Inputs
 

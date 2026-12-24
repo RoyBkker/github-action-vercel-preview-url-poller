@@ -133,16 +133,21 @@ describe("looking up on GitHub", () => {
 describe("preview or production", () => {
   const both = { deployments: [preview, deployment("live", { environment: "Production" })] };
 
+  const fromForkOnMain = {
+    ...pullRequest,
+    event: { pull_request: { head: { sha: "HEAD", ref: "main" } } },
+  };
+
   test.concurrent.each([
-    ["a pull request", pullRequest],
+    ["a pull request", fromForkOnMain],
     [
       "a pull request with SEARCH_BRANCH_NAME",
-      { ...pullRequest, env: { SEARCH_BRANCH_NAME: "feature" } },
+      { ...fromForkOnMain, env: { SEARCH_BRANCH_NAME: "main" } },
     ],
     [
       "a comment on a pull request with SEARCH_BRANCH_NAME",
       {
-        env: { ...onDefaultBranch, SEARCH_BRANCH_NAME: "feature" },
+        env: { ...onDefaultBranch, SEARCH_BRANCH_NAME: "main" },
         event: { issue: { pull_request: {} } },
       },
     ],
@@ -154,13 +159,13 @@ describe("preview or production", () => {
           workflow_run: {
             event: "pull_request",
             head_sha: "HEAD",
-            head_branch: "feature",
+            head_branch: "main",
           },
         },
       },
     ],
-  ])("never gives %s the production deployment", async (_, run) => {
-    const commits = (commit) => ({ HEAD: commit, "refs/heads/feature": commit });
+  ])("never gives %s production, even from a branch called main", async (_, run) => {
+    const commits = (commit) => ({ HEAD: commit, "refs/heads/main": commit });
     expectUrl(await runAction({ ...run, commits: commits(both) }), "preview");
 
     const onlyProduction = await runAction({
@@ -168,24 +173,68 @@ describe("preview or production", () => {
       commits: commits({ deployments: [production] }),
     });
     expect(onlyProduction.exitCode).toBe(1);
-    expect(onlyProduction.outputs).toEqual({});
+    expect(onlyProduction.outputs).toEqual({ deployment_state: "BUILDING" });
   });
 
-  test.concurrent("prefers production on other runs, even over a newer preview", async () => {
+  test.concurrent("gives the default branch production, even over a newer preview", async () => {
     const result = await onPush({
       deployments: [production, deployment("later")],
     });
     expectUrl(result, "production");
   });
 
-  test.concurrent("falls back to the other deployments on other runs", async () => {
-    const result = await onPush({
-      deployments: [
-        preview,
-        deployment("staging", { environment: "staging" }),
-      ],
+  test.concurrent("waits for production when the pushed commit already has a preview", async () => {
+    const result = await runAction({
+      env: onDefaultBranch,
+      commits: (request) => ({
+        MAIN:
+          request < 3
+            ? ready
+            : { statuses: [status()], deployments: [preview, production] },
+      }),
+    });
+    expectUrl(result, "production");
+    expect(result.requests).toBe(3);
+  });
+
+  test.concurrent.each([
+    ["the default branch", "refs/heads/main", preview, /Preview.*waits for production/],
+    ["another branch", "refs/heads/staging", production, /Production.*waits for a preview/],
+  ])("does not settle for the wrong kind on %s", async (_, ref, other, reason) => {
+    for (const statuses of [undefined, [status()]]) {
+      const result = await runAction({
+        env: { GITHUB_SHA: "MAIN", GITHUB_REF: ref },
+        commits: { MAIN: { statuses, deployments: [other] } },
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.outputs).toEqual({ deployment_state: "BUILDING" });
+      expect(result.log).toMatch(reason);
+      expect(result.log).toContain("vercel_token");
+      expect(result.log).not.toContain("undefined");
+    }
+  });
+
+  test.concurrent("gives another branch its preview or custom environment", async () => {
+    const result = await runAction({
+      env: { GITHUB_SHA: "MAIN", GITHUB_REF: "refs/heads/staging" },
+      commits: {
+        MAIN: {
+          deployments: [
+            deployment("staging", { environment: "staging" }),
+            production,
+          ],
+        },
+      },
     });
     expectUrl(result, "staging");
+  });
+
+  test.concurrent("takes the newest deployment of a tagged commit", async () => {
+    const result = await runAction({
+      env: { GITHUB_SHA: "MAIN", GITHUB_REF: "refs/tags/v1" },
+      commits: { MAIN: { deployments: [preview, production] } },
+    });
+    expectUrl(result, "production");
   });
 });
 
@@ -215,7 +264,7 @@ describe("several Vercel projects", () => {
     });
     expect(result.exitCode).toBe(1);
     expect(result.outputs).toEqual({});
-    expect(result.log).toMatch(/vercel_project_name.*docs/);
+    expect(result.log).toMatch(/vercel_project_name.*so far: docs/);
   });
 
   test.concurrent("looks only at the chosen project", async () => {
@@ -238,11 +287,14 @@ describe("several Vercel projects", () => {
     expectUrl(result, "web");
   });
 
-  test.concurrent("uses the only project there is, whatever name is set", async () => {
+  test.concurrent("does not accept a project it cannot check the name of", async () => {
     const result = await onPullRequest(ready, {
-      inputs: { vercel_project_name: "anything" },
+      inputs: { vercel_project_name: "docs" },
     });
-    expectUrl(result, "preview");
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toBe(1);
+    expect(result.outputs).toEqual({});
+    expect(result.log).toContain("Remove vercel_project_name");
   });
 
   test.concurrent("names the projects it did see when the chosen one never shows up", async () => {
@@ -290,6 +342,26 @@ describe("without a deployment", () => {
 });
 
 describe("deployment states", () => {
+  test.concurrent.each([
+    ["Deployment has failed", 1, { deployment_state: "ERROR" }],
+    [
+      "Authorization required to deploy.",
+      0,
+      {
+        deployment_state: "READY",
+        url: "https://preview.vercel.app",
+        preview_url: "preview.vercel.app",
+      },
+    ],
+  ])("after an earlier success, a status of %s exits with %d", async (description, exitCode, outputs) => {
+    const result = await onPullRequest({
+      statuses: [status("FAILURE", { description })],
+      deployments: [preview],
+    });
+    expect(result.exitCode).toBe(exitCode);
+    expect(result.outputs).toEqual(outputs);
+  });
+
   test.concurrent.each([
     ["FAILURE", "ERROR"],
     ["ERROR", "ERROR"],
@@ -417,6 +489,15 @@ describe("inputs", () => {
     expect(result.exitCode).toBe(1);
     expect(result.requests).toBe(0);
     expect(result.log).toContain("match_preview_url needs vercel_token");
+  });
+
+  test.concurrent("an empty vercel_token next to a project id is a mistake, as in v2.0.0", async () => {
+    const result = await onPullRequest(ready, {
+      inputs: { vercel_project_id: "prj_1" },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toBe(0);
+    expect(result.log).toMatch(/vercel_token is empty.*Dependabot.*vercel_project_id/);
   });
 
   test.concurrent("vercel_token still needs vercel_project_id", async () => {

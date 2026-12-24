@@ -48,6 +48,12 @@ function vercelLookup(token, target) {
 
 function githubLookup(target, event) {
   if (target.host) throw new Error("match_preview_url needs vercel_token");
+  if (core.getInput("vercel_project_id")) {
+    throw new Error(
+      "vercel_token is empty. GitHub does not pass secrets to pull requests from forks or Dependabot. " +
+        "To read what Vercel reports to GitHub instead, remove vercel_project_id",
+    );
+  }
   const token = core.getInput("github_token", { required: true });
   const projectName = core.getInput("vercel_project_name");
   const seenProjects = new Set();

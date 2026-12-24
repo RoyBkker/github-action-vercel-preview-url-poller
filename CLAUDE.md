@@ -33,6 +33,8 @@ Vercel posts two things, and `src/github.js` needs both:
 - A commit status, `Vercel` or `Vercel – <project>` (en dash) when the repository has several projects. It exists from the start of the build. Skipped builds are a `SUCCESS` here, told apart only by their description, and blocked forks are a `FAILURE`.
 - A GitHub deployment, `Preview` or `Production` with the same suffix. It has the URL, but only appears when the build ends, and never for a build that the Ignored Build Step skipped.
 
+A commit can have a preview and a production deployment, for example after a merge queue or a fast-forward, and neither names its branch. So the default branch waits for production and everything else for a preview, even when the other kind is ready. The status is shared by both and is posted about a second before the deployment, so a deployment can be older than the status next to it.
+
 Some repositories have only one of the two. Never report ready without a URL, and never guess between projects: they can report minutes apart, so the first one seen may be the wrong site.
 
 ## Development Commands

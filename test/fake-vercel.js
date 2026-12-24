@@ -42,7 +42,14 @@ function answerGraphql(commits, { variables, query }, send) {
       ),
     },
   };
-  send(200, { data: { repository: { object: object ?? null } } });
+  send(200, {
+    data: {
+      repository: {
+        defaultBranchRef: { name: "main" },
+        object: object ?? null,
+      },
+    },
+  });
 }
 
 /**

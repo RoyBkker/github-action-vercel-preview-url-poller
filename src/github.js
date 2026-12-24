@@ -66,8 +66,10 @@ async function queryGitHub(token, variables, signal) {
     }
     throw transientError(`GitHub API: ${body.errors[0].message}`);
   }
-  if (!body?.data?.repository) throw transientError(UNEXPECTED);
-  return body.data.repository;
+  const repository = body?.data?.repository;
+  // Without the default branch, a push to it could pass on a preview.
+  if (!repository?.defaultBranchRef) throw transientError(UNEXPECTED);
+  return repository;
 }
 
 const isFailure = (status) => ["FAILURE", "ERROR"].includes(status?.state);
@@ -146,7 +148,7 @@ async function findDeployment({
   if (status?.state === "PENDING") return { state: "BUILDING" };
 
   const candidates = deployments.filter((d) => isChosen(d.environment));
-  const { kind, fits } = wantedKind(target, defaultBranchRef?.name);
+  const { kind, fits } = wantedKind(target, defaultBranchRef.name);
   const deployment = candidates.find(fits);
   if (!deployment) {
     const final = fromStatus(status);

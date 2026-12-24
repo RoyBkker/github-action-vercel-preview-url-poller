@@ -420,6 +420,18 @@ describe("when GitHub does not answer properly", () => {
     ["a page that is not JSON", (send) => send(200, "<html>")],
     ["an empty answer", (send) => send(200, {})],
     [
+      "an answer without the default branch",
+      (send) =>
+        send(200, {
+          data: {
+            repository: {
+              defaultBranchRef: null,
+              object: { status: null, deployments: { nodes: [deployment("early")] } },
+            },
+          },
+        }),
+    ],
+    [
       "partial data with an error",
       (send) =>
         send(200, {

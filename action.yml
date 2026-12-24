@@ -1,5 +1,5 @@
-name: "Vercel Preview URL with Status Polling"
-description: "Retrieve Vercel preview URL and poll for deployment status until ready"
+name: "Wait for Vercel Preview Deployment"
+description: "Wait until Vercel has deployed the commit you are testing, then get its URL for Playwright, Cypress or Lighthouse"
 author: "Roy Bakker"
 branding:
   icon: "activity"
@@ -16,10 +16,10 @@ inputs:
     description: "Vercel project ID"
     required: true
   match_preview_url:
-    description: "Exact string to match the preview URL"
+    description: "URL of the deployment to wait for, such as the output of vercel deploy. Skips the commit lookup"
     required: false
   max_timeout:
-    description: "Maximum timeout (in seconds) to wait for deployment"
+    description: "Maximum time in seconds to find the deployment and wait for it"
     required: false
     default: "300"
   deployment_ready_states:
@@ -29,15 +29,17 @@ inputs:
   deployment_error_states:
     description: "Comma-separated list of states that are considered errors"
     required: false
-    default: "ERROR"
+    default: "ERROR,CANCELED,BLOCKED"
   polling_interval:
     description: "Interval (in seconds) between status checks"
     required: false
     default: "5"
 
 outputs:
+  url:
+    description: "The deployment URL, including https://"
   preview_url:
-    description: "The URL of the Vercel preview deployment"
+    description: "The deployment URL without https://"
   deployment_state:
     description: "Current state of the deployment"
   branch_alias:

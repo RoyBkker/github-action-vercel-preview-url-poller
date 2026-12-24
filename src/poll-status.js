@@ -1,68 +1,67 @@
 const core = require("@actions/core");
-const axios = require("axios");
+
+const MAX_REQUEST_MS = 10_000;
+const MIN_REQUEST_MS = 1_000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Polls a Vercel deployment until it reaches a ready or error state
+ * Calls `find` until the deployment is ready, has failed, or time runs out.
+ * Returns the last deployment seen, plus `failure` when it is not usable.
  */
-async function pollDeploymentStatus({
-  token,
-  teamId,
-  deploymentId,
-  maxTimeout = 300,
-  pollingInterval = 5,
-  readyStates = ["READY"],
-  errorStates = ["ERROR"],
+async function waitForDeployment({
+  find,
+  description,
+  readyStates,
+  errorStates,
+  maxTimeout,
+  pollingInterval,
 }) {
-  const baseUrl = "https://api.vercel.com";
-  const startTime = Date.now();
-  const timeoutMs = maxTimeout * 1000;
-  const intervalMs = pollingInterval * 1000;
+  const deadline = Date.now() + maxTimeout * 1000;
+  let deployment = null;
+  let lastError = null;
 
-  // Set up headers with auth token
-  const headers = {
-    Authorization: `Bearer ${token}`,
-  };
-
-  // Build the API URL
-  let apiUrl = `${baseUrl}/v13/deployments/${deploymentId}`;
-  if (teamId) {
-    apiUrl += `?teamId=${teamId}`;
-  }
-
-  let currentState = null;
-
-  while (Date.now() - startTime < timeoutMs) {
-    core.info(
-      `Checking deployment status (${Math.round(
-        (Date.now() - startTime) / 1000
-      )}s elapsed)...`
-    );
-
-    // Make the API request
-    const response = await axios.get(apiUrl, { headers });
-    currentState = response.data.status;
-
-    core.info(`Current state: ${currentState}`);
-
-    // If the deployment is ready, we're done
-    if (readyStates.includes(currentState)) {
-      core.info("Deployment is ready!");
-      return currentState;
+  for (;;) {
+    const budget = Math.min(MAX_REQUEST_MS, deadline - Date.now());
+    try {
+      deployment =
+        (await find({ timeoutMs: Math.max(MIN_REQUEST_MS, budget) })) ??
+        deployment;
+      lastError = null;
+      core.info(
+        deployment
+          ? `${deployment.url} is ${deployment.state}`
+          : `No deployment for ${description} yet`,
+      );
+    } catch (error) {
+      if (!error.transient) return { deployment, failure: error.message };
+      lastError = error.message;
+      core.info(`${error.message}. Trying again.`);
     }
 
-    // If the deployment has an error, fail
-    if (errorStates.includes(currentState)) {
-      throw new Error(`Deployment failed with state: ${currentState}`);
+    if (readyStates.includes(deployment?.state)) return { deployment };
+    if (errorStates.includes(deployment?.state)) {
+      const reason = deployment.reason ? `: ${deployment.reason}` : "";
+      return {
+        deployment,
+        failure: `Deployment ${deployment.url} is ${deployment.state}${reason}`,
+      };
     }
 
-    // Otherwise, wait and try again
-    core.info(`Waiting ${pollingInterval} seconds before next check...`);
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const status = deployment
+        ? `Deployment ${deployment.url} is still ${deployment.state}`
+        : `No deployment found for ${description}`;
+      return {
+        deployment,
+        failure: [`Timed out after ${maxTimeout} seconds`, status, lastError]
+          .filter(Boolean)
+          .join(". "),
+      };
+    }
+    await sleep(Math.min(pollingInterval * 1000, remaining));
   }
-
-  throw new Error(
-    `Timed out after ${maxTimeout} seconds. Final state: ${currentState}`
-  );
 }
 
-module.exports = { pollDeploymentStatus };
+module.exports = { waitForDeployment };

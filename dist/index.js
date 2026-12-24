@@ -35792,73 +35792,72 @@ module.exports = {
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 const core = __nccwpck_require__(7153);
-const axios = __nccwpck_require__(2314);
+
+const MAX_REQUEST_MS = 10_000;
+const MIN_REQUEST_MS = 1_000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Polls a Vercel deployment until it reaches a ready or error state
+ * Calls `find` until the deployment is ready, has failed, or time runs out.
+ * Returns the last deployment seen, plus `failure` when it is not usable.
  */
-async function pollDeploymentStatus({
-  token,
-  teamId,
-  deploymentId,
-  maxTimeout = 300,
-  pollingInterval = 5,
-  readyStates = ["READY"],
-  errorStates = ["ERROR"],
+async function waitForDeployment({
+  find,
+  description,
+  readyStates,
+  errorStates,
+  maxTimeout,
+  pollingInterval,
 }) {
-  const baseUrl = "https://api.vercel.com";
-  const startTime = Date.now();
-  const timeoutMs = maxTimeout * 1000;
-  const intervalMs = pollingInterval * 1000;
+  const deadline = Date.now() + maxTimeout * 1000;
+  let deployment = null;
+  let lastError = null;
 
-  // Set up headers with auth token
-  const headers = {
-    Authorization: `Bearer ${token}`,
-  };
-
-  // Build the API URL
-  let apiUrl = `${baseUrl}/v13/deployments/${deploymentId}`;
-  if (teamId) {
-    apiUrl += `?teamId=${teamId}`;
-  }
-
-  let currentState = null;
-
-  while (Date.now() - startTime < timeoutMs) {
-    core.info(
-      `Checking deployment status (${Math.round(
-        (Date.now() - startTime) / 1000
-      )}s elapsed)...`
-    );
-
-    // Make the API request
-    const response = await axios.get(apiUrl, { headers });
-    currentState = response.data.status;
-
-    core.info(`Current state: ${currentState}`);
-
-    // If the deployment is ready, we're done
-    if (readyStates.includes(currentState)) {
-      core.info("Deployment is ready!");
-      return currentState;
+  for (;;) {
+    const budget = Math.min(MAX_REQUEST_MS, deadline - Date.now());
+    try {
+      deployment =
+        (await find({ timeoutMs: Math.max(MIN_REQUEST_MS, budget) })) ??
+        deployment;
+      lastError = null;
+      core.info(
+        deployment
+          ? `${deployment.url} is ${deployment.state}`
+          : `No deployment for ${description} yet`,
+      );
+    } catch (error) {
+      if (!error.transient) return { deployment, failure: error.message };
+      lastError = error.message;
+      core.info(`${error.message}. Trying again.`);
     }
 
-    // If the deployment has an error, fail
-    if (errorStates.includes(currentState)) {
-      throw new Error(`Deployment failed with state: ${currentState}`);
+    if (readyStates.includes(deployment?.state)) return { deployment };
+    if (errorStates.includes(deployment?.state)) {
+      const reason = deployment.reason ? `: ${deployment.reason}` : "";
+      return {
+        deployment,
+        failure: `Deployment ${deployment.url} is ${deployment.state}${reason}`,
+      };
     }
 
-    // Otherwise, wait and try again
-    core.info(`Waiting ${pollingInterval} seconds before next check...`);
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const status = deployment
+        ? `Deployment ${deployment.url} is still ${deployment.state}`
+        : `No deployment found for ${description}`;
+      return {
+        deployment,
+        failure: [`Timed out after ${maxTimeout} seconds`, status, lastError]
+          .filter(Boolean)
+          .join(". "),
+      };
+    }
+    await sleep(Math.min(pollingInterval * 1000, remaining));
   }
-
-  throw new Error(
-    `Timed out after ${maxTimeout} seconds. Final state: ${currentState}`
-  );
 }
 
-module.exports = { pollDeploymentStatus };
+module.exports = { waitForDeployment };
 
 
 /***/ }),
@@ -35866,118 +35865,155 @@ module.exports = { pollDeploymentStatus };
 /***/ 6100:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
-const core = __nccwpck_require__(7153);
 const axios = __nccwpck_require__(2314);
 
+const API_URL = "https://api.vercel.com";
+
 /**
- * Retrieves the preview URL from Vercel for the current branch
+ * Works out which deployment this workflow run is about: an exact host, the
+ * newest one on a branch, or one built from a commit in `shas`.
  */
-async function retrievePreviewUrl({
-  token,
-  teamId,
-  projectId,
-  matchPreviewUrl,
-}) {
-  const baseUrl = "https://api.vercel.com";
-
-  // Get the current branch name from the GitHub context
-  //   const branchName = github.context.ref.replace("refs/heads/", "");
-  //   core.info(`Looking for deployments for branch: ${branchName}`);
-
-  // Get the correct branch name from GitHub context
-  // First check if a branch name override is provided
-  const searchBranchName = process.env.SEARCH_BRANCH_NAME || "";
-
-  // Determine the default branch name based on event type
-  let defaultGithubBranch;
-  if (
-    process.env.GITHUB_EVENT_NAME === "pull_request" ||
-    process.env.GITHUB_EVENT_NAME === "pull_request_target"
-  ) {
-    // For pull requests, use GITHUB_HEAD_REF (the source branch)
-    defaultGithubBranch = process.env.GITHUB_HEAD_REF;
-  } else {
-    // For other events, use GITHUB_REF but strip off refs/heads/ prefix
-    defaultGithubBranch = process.env.GITHUB_REF.replace("refs/heads/", "");
+function resolveTarget({ env, event, matchPreviewUrl }) {
+  if (matchPreviewUrl) {
+    return {
+      host: matchPreviewUrl.replace(/^https?:\/\//, "").replace(/\/.*$/, ""),
+    };
   }
 
-  // Use the override if provided, otherwise use the default branch name
-  const branchName =
-    searchBranchName.length > 0 ? searchBranchName : defaultGithubBranch;
+  if (env.SEARCH_BRANCH_NAME) {
+    return { branch: env.SEARCH_BRANCH_NAME };
+  }
 
-  core.info(`Looking for deployments for branch: ${branchName}`);
+  const ref = env.GITHUB_REF || "";
 
-  // Set up headers with auth token
-  const headers = {
-    Authorization: `Bearer ${token}`,
+  if (event.pull_request) {
+    const { sha, ref: branch } = event.pull_request.head;
+    const shas = [sha];
+    // Deploys made inside the job carry the merge commit that GitHub checked
+    // out. On pull_request_target GITHUB_SHA is the base branch instead.
+    if (ref.startsWith("refs/pull/")) shas.push(env.GITHUB_SHA);
+    return { shas, branch, acceptOtherPreviews: true };
+  }
+  // GITHUB_SHA is the default branch here, not the commit under test.
+  if (event.workflow_run) {
+    const { head_sha: sha, head_branch: branch } = event.workflow_run;
+    return { shas: [sha], branch };
+  }
+
+  if (event.issue?.pull_request) {
+    throw new Error(
+      "GitHub does not tell comment-triggered workflows which commit the pull request is on. " +
+        "Set the SEARCH_BRANCH_NAME environment variable to the pull request branch.",
+    );
+  }
+
+  const branch = ref.startsWith("refs/heads/")
+    ? ref.slice("refs/heads/".length)
+    : undefined;
+  return { shas: [env.GITHUB_SHA], branch };
+}
+
+function describeTarget({ host, shas, branch }) {
+  if (host) return `URL ${host}`;
+  return [shas && `commit ${shas[0]}`, branch && `branch ${branch}`]
+    .filter(Boolean)
+    .join(" on ");
+}
+
+function isOnBranch({ gitSource, meta }, branch) {
+  return [
+    gitSource?.ref,
+    meta?.githubCommitRef,
+    meta?.gitCommitRef,
+  ].includes(branch);
+}
+
+function pickDeployment(deployments, { branch, acceptOtherPreviews }) {
+  const newestFirst = deployments.sort((a, b) => b.createdAt - a.createdAt);
+  if (!branch) return newestFirst[0];
+
+  const own = newestFirst.find((d) => isOnBranch(d, branch));
+  if (own || !acceptOtherPreviews) return own;
+
+  // Vercel can reuse another branch's deployment of the same commit, and
+  // `vercel deploy` records the branch as HEAD inside a pull request job.
+  return newestFirst.find(
+    (d) => d.readyState === "READY" && d.target !== "production",
+  );
+}
+
+/** Errors worth retrying have `transient` set. */
+async function getFromVercel(path, { token, params, timeoutMs, hint }) {
+  try {
+    const { data } = await axios.get(`${API_URL}${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      params,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return data;
+  } catch (error) {
+    const status = error.response?.status;
+    if (!status || status === 429 || status >= 500) {
+      const noAnswer = axios.isCancel(error) && "no answer in time";
+      const reason = status ? `HTTP ${status}` : noAnswer || error.message;
+      throw Object.assign(new Error(`Vercel API request failed: ${reason}`), {
+        transient: true,
+      });
+    }
+    const reason = error.response.data?.error?.message || error.message;
+    throw new Error(
+      `Vercel API returned HTTP ${status}: ${reason}. Check ${hint}.`,
+    );
+  }
+}
+
+/**
+ * Returns the deployment that matches the target, or null when Vercel has not
+ * created one yet.
+ */
+async function findDeployment({ token, teamId, projectId, target, timeoutMs }) {
+  const get = (path, params, hint) =>
+    getFromVercel(path, {
+      token,
+      params: { ...params, teamId: teamId || undefined },
+      timeoutMs,
+      hint,
+    });
+  const list = async (query) => {
+    const { deployments } = await get(
+      "/v7/deployments",
+      { projectId, ...query },
+      "vercel_token, vercel_project_id and vercel_team_id",
+    );
+    return deployments;
   };
 
-  // Build the API URL
-  let apiUrl = `${baseUrl}/v6/deployments`;
-  const params = new URLSearchParams({
-    projectId: projectId,
-    limit: "100",
-  });
-
-  if (teamId) {
-    params.append("teamId", teamId);
-  }
-
-  apiUrl = `${apiUrl}?${params.toString()}`;
-
-  // Make the API request
-  const response = await axios.get(apiUrl, { headers });
-
-  if (!response.data || !response.data.deployments) {
-    throw new Error("No deployments found in Vercel response");
-  }
-
-  // Filter deployments by branch name (meta.githubCommitRef)
-  const deployments = response.data.deployments.filter((deployment) => {
-    return deployment.meta && deployment.meta.githubCommitRef === branchName;
-  });
-
-  if (deployments.length === 0) {
-    throw new Error(`No deployments found for branch: ${branchName}`);
-  }
-
-  let deployment = undefined;
-
-  // Try to find the deployment by matching the preview URL, if provided
-  if (matchPreviewUrl) {
-    // Remove the protocol prefix from the URL
-    const exactMatch = matchPreviewUrl.startsWith("https://")
-      ? matchPreviewUrl.slice(8)
-      : matchPreviewUrl;
-
-    // Try to find the deployment with the exact URL match
-    deployment = deployments.find(
-      (deployment) => deployment.url === exactMatch,
+  let deployment;
+  if (target.host) {
+    deployment = await get(
+      `/v13/deployments/${encodeURIComponent(target.host)}`,
+      {},
+      "match_preview_url, vercel_token and vercel_team_id",
     );
-
-    if (deployment === undefined) {
-      console.warn(
-        `No deployment found with exact URL match: ${exactMatch}. Falling back to most recent deployment.`,
-      );
+  } else if (target.shas) {
+    for (const sha of target.shas) {
+      deployment = pickDeployment(await list({ sha }), target);
+      if (deployment) break;
     }
+  } else {
+    deployment = pickDeployment(await list({ branch: target.branch }), {});
   }
-
-  // If no matching deployment is found, use the most recent deployment
-  if (deployment === undefined) {
-    // Sort by createdAt to get the most recent deployment
-    deployments.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-    deployment = deployments[0];
-  }
+  if (!deployment) return null;
 
   return {
     url: deployment.url,
-    deploymentId: deployment.uid,
-    state: deployment.state,
+    state: deployment.readyState,
+    reason: deployment.errorMessage,
     branchAlias: deployment.meta?.branchAlias,
   };
 }
 
-module.exports = { retrievePreviewUrl };
+module.exports = { resolveTarget, describeTarget, findDeployment };
 
 
 /***/ }),
@@ -41697,76 +41733,69 @@ module.exports = /*#__PURE__*/JSON.parse('{"application/1d-interleaved-parityfec
 /******/ 	
 /************************************************************************/
 var __webpack_exports__ = {};
+const fs = __nccwpck_require__(9896);
 const core = __nccwpck_require__(7153);
-const { retrievePreviewUrl } = __nccwpck_require__(6100);
-const { pollDeploymentStatus } = __nccwpck_require__(6368);
+const {
+  resolveTarget,
+  describeTarget,
+  findDeployment,
+} = __nccwpck_require__(6100);
+const { waitForDeployment } = __nccwpck_require__(6368);
+
+function getPositiveNumber(name) {
+  const value = Number(core.getInput(name));
+  if (!(value > 0)) throw new Error(`${name} must be a number above 0`);
+  return value;
+}
+
+function getStates(name) {
+  return core
+    .getInput(name)
+    .split(",")
+    .map((state) => state.trim())
+    .filter(Boolean);
+}
+
+function readEvent() {
+  const path = process.env.GITHUB_EVENT_PATH;
+  return path ? JSON.parse(fs.readFileSync(path, "utf8")) : {};
+}
 
 async function run() {
   try {
-    // Get inputs
     const token = core.getInput("vercel_token", { required: true });
-    const teamId = core.getInput("vercel_team_id");
     const projectId = core.getInput("vercel_project_id", { required: true });
-    const matchPreviewUrl = core.getInput("match_preview_url");
-    const maxTimeout = parseInt(core.getInput("max_timeout"), 10);
-    const pollingInterval = parseInt(core.getInput("polling_interval"), 10);
-    const readyStates = core.getInput("deployment_ready_states").split(",");
-    const errorStates = core.getInput("deployment_error_states").split(",");
+    const teamId = core.getInput("vercel_team_id");
 
-    core.info("Retrieving Vercel preview URL...");
+    const target = resolveTarget({
+      env: process.env,
+      event: readEvent(),
+      matchPreviewUrl: core.getInput("match_preview_url"),
+    });
+    const description = describeTarget(target);
+    core.info(`Waiting for the Vercel deployment of ${description}`);
 
-    // First, retrieve the preview URL and initial state
-    const { url, deploymentId, state, branchAlias } = await retrievePreviewUrl({
-      token,
-      teamId,
-      projectId,
-      matchPreviewUrl,
+    const { deployment, failure } = await waitForDeployment({
+      find: ({ timeoutMs }) =>
+        findDeployment({ token, teamId, projectId, target, timeoutMs }),
+      description,
+      readyStates: getStates("deployment_ready_states"),
+      errorStates: getStates("deployment_error_states"),
+      maxTimeout: getPositiveNumber("max_timeout"),
+      pollingInterval: getPositiveNumber("polling_interval"),
     });
 
-    if (!url || !deploymentId) {
-      throw new Error("Failed to retrieve deployment information");
+    if (deployment) {
+      core.setOutput("deployment_state", deployment.state);
+      if (deployment.url) {
+        core.setOutput("url", `https://${deployment.url}`);
+        core.setOutput("preview_url", deployment.url);
+      }
+      if (deployment.branchAlias) {
+        core.setOutput("branch_alias", deployment.branchAlias);
+      }
     }
-
-    core.info(`Found preview URL: ${url}`);
-    core.info(`Current deployment state: ${state}`);
-
-    if (branchAlias) {
-      core.info(`Branch alias: ${branchAlias}`);
-    }
-
-    // Set outputs for the initial URL and state
-    core.setOutput("preview_url", url);
-    core.setOutput("deployment_state", state);
-
-    if (branchAlias) {
-      core.setOutput("branch_alias", branchAlias);
-    }
-
-    // If the deployment is already in a ready state, we're done
-    if (readyStates.includes(state)) {
-      core.info("Deployment is already ready!");
-      return;
-    }
-
-    // If the deployment is in an error state, fail the action
-    if (errorStates.includes(state)) {
-      throw new Error(`Deployment is in error state: ${state}`);
-    }
-
-    // Otherwise, start polling for status until ready
-    core.info("Starting to poll for deployment status...");
-    const finalState = await pollDeploymentStatus({
-      token,
-      teamId,
-      deploymentId,
-      maxTimeout,
-      pollingInterval,
-      readyStates,
-      errorStates,
-    });
-
-    core.info(`Final deployment state: ${finalState}`);
-    core.setOutput("deployment_state", finalState);
+    if (failure) core.setFailed(failure);
   } catch (error) {
     core.setFailed(error.message);
   }

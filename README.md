@@ -92,7 +92,7 @@ steps:
       BASE_URL: ${{ steps.vercel.outputs.url }}
 ```
 
-Vercel marks a build it skips as `CANCELED`. Adding that to the ready states lets the job pass, and the `if` keeps the tests from running without a build. A build that someone cancels by hand passes the same way.
+When an [Ignored Build Step](https://vercel.com/docs/project-configuration/project-settings#ignored-build-step) skips a build, Vercel marks the deployment `CANCELED`. Adding that to the ready states lets the job pass, and the `if` keeps the tests from running without a build. A build that someone cancels by hand passes the same way. If a commit gets no deployment at all, the action fails at `max_timeout`.
 
 ## Which commit it uses
 
@@ -153,8 +153,10 @@ This action asks Vercel for the deployment state, so it needs a Vercel token and
 ## Upgrading from v1
 
 - v1 took the newest deployment on the branch, which could be the previous commit. v2 waits for the exact commit. Set `SEARCH_BRANCH_NAME` if you want the old behaviour.
-- Cancelled and blocked builds now fail at once, including builds Vercel skips. The v1 README suggested `deployment_ready_states: "READY,CANCELED"`. Remove `CANCELED` unless you check `deployment_state` afterwards.
+- Cancelled and blocked builds now fail at once, including builds that an Ignored Build Step skips. The v1 README suggested `deployment_ready_states: "READY,CANCELED"`. Remove `CANCELED` unless you check `deployment_state` afterwards.
 - `match_preview_url` no longer falls back to another deployment.
+- Workflows started by a comment on a pull request now need `SEARCH_BRANCH_NAME`. v1 used the default branch there.
+- `max_timeout` and `polling_interval` must be plain numbers. v1 accepted values such as `5s`.
 - `preview_url` is unchanged. The new `url` output includes `https://`.
 
 ## License

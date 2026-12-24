@@ -186,6 +186,38 @@ describe("choosing the deployment", () => {
   });
 });
 
+describe("bad input and answers", () => {
+  test.concurrent.each(["https://", "/"])("rejects match_preview_url %s, which has no host", async (url) => {
+    const result = await runAction({
+      ...pullRequest,
+      inputs: { match_preview_url: url },
+      deployments: [preview, production],
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.outputs).toEqual({});
+    expect(result.requests).toBe(0);
+    expect(result.log).toContain("match_preview_url has no host");
+  });
+
+  test.concurrent.each([
+    ["the commit", {}],
+    ["match_preview_url", { match_preview_url: "new.vercel.app" }],
+  ])("retries an answer it cannot read when looking up %s", async (_, inputs) => {
+    const result = await runAction({
+      ...pullRequest,
+      inputs,
+      deployments: [preview],
+      respond: (request, send) => {
+        if (request > 1) return false;
+        send(200, "<html>");
+        return true;
+      },
+    });
+    expect(result.outputs.url).toBe("https://new.vercel.app");
+    expect(result.log).toContain("unexpected response");
+  });
+});
+
 describe("waiting", () => {
   test.concurrent("waits while the deployment builds", async () => {
     const building = { ...preview, readyState: "BUILDING" };
@@ -265,6 +297,41 @@ describe("waiting", () => {
     expect(result.log).toContain("Timed out after 1 seconds");
     expect(result.log).toContain("no answer in time");
     expect(result.seconds).toBeLessThan(4);
+  });
+
+  test.concurrent("gives both lookups of a pull request one time limit", async () => {
+    const inJob = deployment("late", { sha: "MERGE" });
+    const result = await runAction({
+      ...pullRequest,
+      respond: (request, send) => {
+        const deployments = request % 2 ? [] : [inJob];
+        setTimeout(() => send(200, { deployments }), 700);
+        return true;
+      },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.outputs).toEqual({});
+  });
+
+  test.concurrent("reports a failed deployment made in the job", async () => {
+    const failed = deployment("failed", {
+      sha: "MERGE",
+      branch: "HEAD",
+      state: "ERROR",
+    });
+    const result = await runAction({ ...pullRequest, deployments: [failed] });
+    expect(result.exitCode).toBe(1);
+    expect(result.log).toContain("failed.vercel.app is ERROR");
+  });
+
+  test.concurrent("accepts a max_timeout with decimals", async () => {
+    const result = await runAction({
+      ...pullRequest,
+      inputs: { max_timeout: "1.0005" },
+      deployments: [preview],
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.log).not.toContain("out of range");
   });
 
   test.concurrent("does not sleep past max_timeout", async () => {

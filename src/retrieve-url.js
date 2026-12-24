@@ -1,16 +1,21 @@
 const axios = require("axios");
 
 const API_URL = "https://api.vercel.com";
+const UNEXPECTED = "Vercel API sent an unexpected response";
 
 /**
  * Works out which deployment this workflow run is about: an exact host, the
- * newest one on a branch, or one built from a commit in `shas`.
+ * newest one on a branch, or the one built from a commit.
  */
 function resolveTarget({ env, event, matchPreviewUrl }) {
   if (matchPreviewUrl) {
-    return {
-      host: matchPreviewUrl.replace(/^https?:\/\//, "").replace(/\/.*$/, ""),
-    };
+    const host = matchPreviewUrl
+      .replace(/^https?:\/\//, "")
+      .replace(/\/.*$/, "");
+    if (!host) {
+      throw new Error(`match_preview_url has no host: ${matchPreviewUrl}`);
+    }
+    return { host };
   }
 
   if (env.SEARCH_BRANCH_NAME) {
@@ -21,16 +26,14 @@ function resolveTarget({ env, event, matchPreviewUrl }) {
 
   if (event.pull_request) {
     const { sha, ref: branch } = event.pull_request.head;
-    const shas = [sha];
-    // Deploys made inside the job carry the merge commit that GitHub checked
-    // out. On pull_request_target GITHUB_SHA is the base branch instead.
-    if (ref.startsWith("refs/pull/")) shas.push(env.GITHUB_SHA);
-    return { shas, branch, acceptOtherPreviews: true };
+    // On pull_request_target GITHUB_SHA is the base branch instead.
+    const mergeSha = ref.startsWith("refs/pull/") ? env.GITHUB_SHA : undefined;
+    return { sha, mergeSha, branch, acceptOtherPreviews: true };
   }
   // GITHUB_SHA is the default branch here, not the commit under test.
   if (event.workflow_run) {
     const { head_sha: sha, head_branch: branch } = event.workflow_run;
-    return { shas: [sha], branch };
+    return { sha, branch };
   }
 
   if (event.issue?.pull_request) {
@@ -43,12 +46,12 @@ function resolveTarget({ env, event, matchPreviewUrl }) {
   const branch = ref.startsWith("refs/heads/")
     ? ref.slice("refs/heads/".length)
     : undefined;
-  return { shas: [env.GITHUB_SHA], branch };
+  return { sha: env.GITHUB_SHA, branch };
 }
 
-function describeTarget({ host, shas, branch }) {
+function describeTarget({ host, sha, branch }) {
   if (host) return `URL ${host}`;
-  return [shas && `commit ${shas[0]}`, branch && `branch ${branch}`]
+  return [sha && `commit ${sha}`, branch && `branch ${branch}`]
     .filter(Boolean)
     .join(" on ");
 }
@@ -61,27 +64,35 @@ function isOnBranch({ gitSource, meta }, branch) {
   ].includes(branch);
 }
 
-function pickDeployment(deployments, { branch, acceptOtherPreviews }) {
-  const newestFirst = deployments.sort((a, b) => b.createdAt - a.createdAt);
-  if (!branch) return newestFirst[0];
+function newest(deployments) {
+  return deployments.sort((a, b) => b.createdAt - a.createdAt)[0];
+}
 
-  const own = newestFirst.find((d) => isOnBranch(d, branch));
+function pickDeployment(deployments, { branch, acceptOtherPreviews }) {
+  if (!branch) return newest(deployments);
+
+  const own = newest(deployments.filter((d) => isOnBranch(d, branch)));
   if (own || !acceptOtherPreviews) return own;
 
-  // Vercel can reuse another branch's deployment of the same commit, and
-  // `vercel deploy` records the branch as HEAD inside a pull request job.
-  return newestFirst.find(
-    (d) => d.readyState === "READY" && d.target !== "production",
+  // Vercel can reuse another branch's deployment of the same commit.
+  return newest(
+    deployments.filter(
+      (d) => d.readyState === "READY" && d.target !== "production",
+    ),
   );
 }
 
+function transientError(message) {
+  return Object.assign(new Error(message), { transient: true });
+}
+
 /** Errors worth retrying have `transient` set. */
-async function getFromVercel(path, { token, params, timeoutMs, hint }) {
+async function getFromVercel(path, { token, params, signal, hint }) {
   try {
     const { data } = await axios.get(`${API_URL}${path}`, {
       headers: { Authorization: `Bearer ${token}` },
       params,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
     return data;
   } catch (error) {
@@ -89,9 +100,7 @@ async function getFromVercel(path, { token, params, timeoutMs, hint }) {
     if (!status || status === 429 || status >= 500) {
       const noAnswer = axios.isCancel(error) && "no answer in time";
       const reason = status ? `HTTP ${status}` : noAnswer || error.message;
-      throw Object.assign(new Error(`Vercel API request failed: ${reason}`), {
-        transient: true,
-      });
+      throw transientError(`Vercel API request failed: ${reason}`);
     }
     const reason = error.response.data?.error?.message || error.message;
     throw new Error(
@@ -105,20 +114,22 @@ async function getFromVercel(path, { token, params, timeoutMs, hint }) {
  * created one yet.
  */
 async function findDeployment({ token, teamId, projectId, target, timeoutMs }) {
+  const signal = AbortSignal.timeout(Math.ceil(timeoutMs));
   const get = (path, params, hint) =>
     getFromVercel(path, {
       token,
       params: { ...params, teamId: teamId || undefined },
-      timeoutMs,
+      signal,
       hint,
     });
   const list = async (query) => {
-    const { deployments } = await get(
+    const data = await get(
       "/v7/deployments",
       { projectId, ...query },
       "vercel_token, vercel_project_id and vercel_team_id",
     );
-    return deployments;
+    if (!Array.isArray(data?.deployments)) throw transientError(UNEXPECTED);
+    return data.deployments;
   };
 
   let deployment;
@@ -128,13 +139,16 @@ async function findDeployment({ token, teamId, projectId, target, timeoutMs }) {
       {},
       "match_preview_url, vercel_token and vercel_team_id",
     );
-  } else if (target.shas) {
-    for (const sha of target.shas) {
-      deployment = pickDeployment(await list({ sha }), target);
-      if (deployment) break;
+    if (!deployment?.readyState) throw transientError(UNEXPECTED);
+  } else if (target.sha) {
+    deployment = pickDeployment(await list({ sha: target.sha }), target);
+    // Deploys made inside the job record the merge commit that GitHub checked
+    // out, often with HEAD as the branch. No other pull request has it.
+    if (!deployment && target.mergeSha) {
+      deployment = newest(await list({ sha: target.mergeSha }));
     }
   } else {
-    deployment = pickDeployment(await list({ branch: target.branch }), {});
+    deployment = newest(await list({ branch: target.branch }));
   }
   if (!deployment) return null;
 

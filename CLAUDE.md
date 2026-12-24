@@ -23,7 +23,7 @@ This is a GitHub Action that retrieves Vercel preview deployment URLs and active
 5. A comment on a pull request: fails, because the payload has no commit
 6. Anything else: `GITHUB_SHA` plus the branch, or only the commit on tags
 
-Never match on the branch alone by default: right after a push it returns the previous commit's preview. The branch still matters, because one commit can have a preview and a production deployment. Push runs need both to match. Pull request runs prefer their own branch, then accept a ready preview of the same commit from another branch, never production.
+Never match on the branch alone by default: right after a push it returns the previous commit's preview. The branch still matters, because one commit can have a preview and a production deployment. Push runs need both to match. Pull request runs prefer their own branch, then accept a ready preview of the same commit from another branch, never production. The merge commit belongs to one pull request, so its newest deployment counts in any state and on any branch.
 
 ## Development Commands
 

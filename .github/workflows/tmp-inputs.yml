@@ -1,0 +1,15 @@
+name: Temporary input check
+on:
+  push:
+    branches: [feat/no-vercel-token]
+permissions:
+  contents: read
+jobs:
+  inputs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/tmp-inputs
+        with:
+          plain_empty: ${{ secrets.DOES_NOT_EXIST }}
+          default_empty: ${{ secrets.DOES_NOT_EXIST }}

@@ -98,6 +98,20 @@ describe("choosing the deployment", () => {
     expect(result.outputs.url).toBe("https://reused.vercel.app");
   });
 
+  test.concurrent("ignores a cancelled build of the same commit on another branch", async () => {
+    const cancelled = deployment("cancelled", {
+      sha: "HEAD",
+      branch: "other",
+      state: "CANCELED",
+    });
+    const result = await runAction({
+      ...pullRequest,
+      deployments: (request) =>
+        request < 4 ? [cancelled] : [cancelled, preview],
+    });
+    expect(result.outputs.url).toBe("https://new.vercel.app");
+  });
+
   test.concurrent("does not test the base branch on pull_request_target", async () => {
     const basePreview = deployment("base", { sha: "BASE", branch: "develop" });
     const result = await runAction({
@@ -273,6 +287,23 @@ describe("waiting", () => {
     expect(result.outputs.url).toBe("https://new.vercel.app");
   });
 
+  test.concurrent("retries an answer that breaks off halfway", async () => {
+    const result = await runAction({
+      ...pullRequest,
+      deployments: [preview],
+      respond: (request, send, res) => {
+        if (request > 1) return false;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.write('{"deployments":[');
+        setTimeout(() => res.destroy(), 20);
+        return true;
+      },
+    });
+    expect(result.outputs.url).toBe("https://new.vercel.app");
+    expect(result.log).toContain("Trying again");
+    expect(result.log).not.toContain("HTTP 200");
+  });
+
   test.concurrent("stops at once when Vercel rejects the token", async () => {
     const result = await runAction({
       ...pullRequest,
@@ -313,9 +344,12 @@ describe("waiting", () => {
     expect(result.outputs).toEqual({});
   });
 
-  test.concurrent("reports a failed deployment made in the job", async () => {
+  test.concurrent.each([
+    ["merge commit", "MERGE"],
+    ["head commit", "HEAD"],
+  ])("reports a failed deployment made in the job from the %s", async (_, sha) => {
     const failed = deployment("failed", {
-      sha: "MERGE",
+      sha,
       branch: "HEAD",
       state: "ERROR",
     });

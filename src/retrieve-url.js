@@ -74,10 +74,13 @@ function pickDeployment(deployments, { branch, acceptOtherPreviews }) {
   const own = newest(deployments.filter((d) => isOnBranch(d, branch)));
   if (own || !acceptOtherPreviews) return own;
 
-  // Vercel can reuse another branch's deployment of the same commit.
+  // Vercel can reuse another branch's deployment of the same commit, and
+  // `vercel deploy` records HEAD when the job checked out a commit.
   return newest(
     deployments.filter(
-      (d) => d.readyState === "READY" && d.target !== "production",
+      (d) =>
+        d.target !== "production" &&
+        (d.readyState === "READY" || isOnBranch(d, "HEAD")),
     ),
   );
 }
@@ -97,15 +100,14 @@ async function getFromVercel(path, { token, params, signal, hint }) {
     return data;
   } catch (error) {
     const status = error.response?.status;
-    if (!status || status === 429 || status >= 500) {
-      const noAnswer = axios.isCancel(error) && "no answer in time";
-      const reason = status ? `HTTP ${status}` : noAnswer || error.message;
-      throw transientError(`Vercel API request failed: ${reason}`);
+    if (status >= 400 && status < 500 && status !== 429) {
+      const reason = error.response.data?.error?.message || error.message;
+      throw new Error(
+        `Vercel API returned HTTP ${status}: ${reason}. Check ${hint}.`,
+      );
     }
-    const reason = error.response.data?.error?.message || error.message;
-    throw new Error(
-      `Vercel API returned HTTP ${status}: ${reason}. Check ${hint}.`,
-    );
+    const reason = axios.isCancel(error) ? "no answer in time" : error.message;
+    throw transientError(`Vercel API request failed: ${reason}`);
   }
 }
 

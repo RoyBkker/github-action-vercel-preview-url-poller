@@ -36,7 +36,7 @@ async function runAction({ deployments, respond, inputs, env, event }) {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
     };
-    if (respond?.(requests, send)) return;
+    if (respond?.(requests, send, res)) return;
 
     const { pathname, searchParams } = new URL(req.url, "http://fake");
     const all =

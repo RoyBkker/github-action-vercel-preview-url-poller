@@ -1,0 +1,48 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npx --yes pnpm@10 install --frozen-lockfile --ignore-scripts
+      - run: npm test
+      - name: Check that dist is built from src
+        run: git diff --exit-code dist
+
+  run-as-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Serve a deployment of this commit after a few requests
+        run: node test/serve-commit.js > /dev/null 2>&1 &
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          FAKE_API_PORT: 4010
+      - uses: ./
+        id: vercel
+        with:
+          vercel_token: unused
+          vercel_project_id: prj_1
+          max_timeout: 30
+          polling_interval: 1
+        env:
+          NODE_OPTIONS: --require ${{ github.workspace }}/test/redirect-https.js
+          FAKE_API_PORT: 4010
+      - name: Check the outputs
+        run: test "$URL $STATE" = "https://this-commit.vercel.app READY"
+        env:
+          URL: ${{ steps.vercel.outputs.url }}
+          STATE: ${{ steps.vercel.outputs.deployment_state }}

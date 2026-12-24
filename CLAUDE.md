@@ -8,27 +8,22 @@ This is a GitHub Action that retrieves Vercel preview deployment URLs and active
 
 ## Core Architecture
 
-The action follows a modular architecture with three main components:
+1. **Entry point** (`src/index.js`): reads and validates inputs, runs the wait, sets outputs, and fails the step when `waitForDeployment` returns a `failure`.
+2. **Choosing the deployment** (`src/retrieve-url.js`): `resolveTarget` turns the workflow event into a target, and `findDeployment` fetches the newest deployment that matches it, or `null`.
+3. **Waiting** (`src/poll-status.js`): one loop calls `findDeployment` until the state is ready, has failed, or `max_timeout` is reached. Errors with `transient` set are retried.
 
-1. **Entry point** (`src/index.js`): Orchestrates the workflow by retrieving inputs from action.yml, calling the URL retrieval module, then polling for deployment status. Sets GitHub Action outputs and handles errors.
+## Choosing the Deployment
 
-2. **URL Retrieval** (`src/retrieve-url.js`): Fetches the latest Vercel deployment for a specific branch using the Vercel API v6 deployments endpoint. Key logic:
-   - Automatically detects branch name based on GitHub event type (pull requests use `GITHUB_HEAD_REF`, other events use `GITHUB_REF`)
-   - Supports optional `SEARCH_BRANCH_NAME` environment variable override
-   - Filters deployments by `meta.githubCommitRef` to match the branch
-   - Returns the most recent deployment by sorting on `createdAt` timestamp
-   - Returns: `url`, `deploymentId`, `state`, and optional `branchAlias`
+`resolveTarget` uses the first rule that applies:
 
-3. **Status Polling** (`src/poll-status.js`): Polls the Vercel API v13 deployments endpoint at configurable intervals until the deployment reaches a ready or error state, or times out. Implements exponential backoff-like behavior through configurable polling intervals.
+1. `match_preview_url`: that exact deployment, with no fallback
+2. `SEARCH_BRANCH_NAME` environment variable: newest deployment on that branch, whatever its commit
+3. `pull_request` in the event payload: `pull_request.head`, then the merge commit in `GITHUB_SHA`, which is what deploys made inside the job record. Not on `pull_request_target`, where `GITHUB_SHA` is the base branch
+4. `workflow_run` in the payload: `head_sha` and `head_branch`, because `GITHUB_SHA` is the default branch there
+5. A comment on a pull request: fails, because the payload has no commit
+6. Anything else: `GITHUB_SHA` plus the branch, or only the commit on tags
 
-## Branch Detection Logic
-
-The action has special handling for pull request events:
-- Pull request events (`pull_request`, `pull_request_target`): Uses `GITHUB_HEAD_REF` (source branch)
-- All other events: Uses `GITHUB_REF` with `refs/heads/` prefix stripped
-- Override: Set `SEARCH_BRANCH_NAME` environment variable to force a specific branch
-
-This is critical for proper deployment matching in PR workflows.
+Never match on the branch alone by default: right after a push it returns the previous commit's preview. The branch still matters, because one commit can have a preview and a production deployment. Push runs need both to match. Pull request runs prefer their own branch, then accept a ready preview of the same commit from another branch, never production. The merge commit belongs to one pull request, so its newest deployment counts in any state and on any branch.
 
 ## Development Commands
 
@@ -39,7 +34,7 @@ pnpm install
 # Build the action (compiles src/ into dist/index.js using @vercel/ncc)
 npm run build
 
-# Run tests
+# Build, then test dist/index.js against a fake Vercel API
 npm test
 
 # Prepare for release (builds automatically)
@@ -48,21 +43,13 @@ npm run prepare
 
 ## Testing the Action
 
-Since this is a GitHub Action, testing typically requires:
-1. Building the action: `npm run build`
-2. Creating a test workflow in `.github/workflows/` that uses the action
-3. Testing in an actual GitHub repository with Vercel deployments
-
-The action requires these secrets/inputs:
-- `vercel_token`: Vercel API token (required)
-- `vercel_project_id`: Vercel project ID (required)
-- `vercel_team_id`: Vercel team ID (optional, for team projects)
+`test/fake-vercel.js` runs the bundled `dist/index.js` as a child process, the way GitHub does, and serves `api.vercel.com` locally. Tests assert exit codes, outputs and requests, not internals.
 
 ## Vercel API Endpoints
 
 The action uses two Vercel API endpoints:
-- **List deployments**: `GET /v6/deployments?projectId={id}&limit=100` - retrieves deployments for a project
-- **Get deployment**: `GET /v13/deployments/{deploymentId}` - polls single deployment status
+- **List deployments**: `GET /v7/deployments?projectId={id}&sha={sha}` - finds the deployments of a commit (`branch={branch}` with `SEARCH_BRANCH_NAME`)
+- **Get deployment**: `GET /v13/deployments/{host}` - used only for `match_preview_url`
 
 Both require Bearer token authentication via `Authorization` header.
 
@@ -70,7 +57,7 @@ Both require Bearer token authentication via `Authorization` header.
 
 The action recognizes configurable deployment states:
 - **Ready states** (default: `READY`): Deployment is fully ready
-- **Error states** (default: `ERROR`): Deployment failed
+- **Error states** (default: `ERROR,CANCELED,BLOCKED`): Deployment failed, was cancelled or skipped, or needs approval
 - **In-progress states**: Any other state triggers continued polling
 
 These can be customized via `deployment_ready_states` and `deployment_error_states` inputs (comma-separated).

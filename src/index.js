@@ -1,73 +1,66 @@
+const fs = require("fs");
 const core = require("@actions/core");
-const { retrievePreviewUrl } = require("./retrieve-url");
-const { pollDeploymentStatus } = require("./poll-status");
+const {
+  resolveTarget,
+  describeTarget,
+  findDeployment,
+} = require("./retrieve-url");
+const { waitForDeployment } = require("./poll-status");
+
+function getPositiveNumber(name) {
+  const value = Number(core.getInput(name));
+  if (!(value > 0)) throw new Error(`${name} must be a number above 0`);
+  return value;
+}
+
+function getStates(name) {
+  return core
+    .getInput(name)
+    .split(",")
+    .map((state) => state.trim())
+    .filter(Boolean);
+}
+
+function readEvent() {
+  const path = process.env.GITHUB_EVENT_PATH;
+  return path ? JSON.parse(fs.readFileSync(path, "utf8")) : {};
+}
 
 async function run() {
   try {
-    // Get inputs
     const token = core.getInput("vercel_token", { required: true });
-    const teamId = core.getInput("vercel_team_id");
     const projectId = core.getInput("vercel_project_id", { required: true });
-    const matchPreviewUrl = core.getInput("match_preview_url");
-    const maxTimeout = parseInt(core.getInput("max_timeout"), 10);
-    const pollingInterval = parseInt(core.getInput("polling_interval"), 10);
-    const readyStates = core.getInput("deployment_ready_states").split(",");
-    const errorStates = core.getInput("deployment_error_states").split(",");
+    const teamId = core.getInput("vercel_team_id");
 
-    core.info("Retrieving Vercel preview URL...");
+    const target = resolveTarget({
+      env: process.env,
+      event: readEvent(),
+      matchPreviewUrl: core.getInput("match_preview_url"),
+    });
+    const description = describeTarget(target);
+    core.info(`Waiting for the Vercel deployment of ${description}`);
 
-    // First, retrieve the preview URL and initial state
-    const { url, deploymentId, state, branchAlias } = await retrievePreviewUrl({
-      token,
-      teamId,
-      projectId,
-      matchPreviewUrl,
+    const { deployment, failure } = await waitForDeployment({
+      find: ({ timeoutMs }) =>
+        findDeployment({ token, teamId, projectId, target, timeoutMs }),
+      description,
+      readyStates: getStates("deployment_ready_states"),
+      errorStates: getStates("deployment_error_states"),
+      maxTimeout: getPositiveNumber("max_timeout"),
+      pollingInterval: getPositiveNumber("polling_interval"),
     });
 
-    if (!url || !deploymentId) {
-      throw new Error("Failed to retrieve deployment information");
+    if (deployment) {
+      core.setOutput("deployment_state", deployment.state);
+      if (deployment.url) {
+        core.setOutput("url", `https://${deployment.url}`);
+        core.setOutput("preview_url", deployment.url);
+      }
+      if (deployment.branchAlias) {
+        core.setOutput("branch_alias", deployment.branchAlias);
+      }
     }
-
-    core.info(`Found preview URL: ${url}`);
-    core.info(`Current deployment state: ${state}`);
-
-    if (branchAlias) {
-      core.info(`Branch alias: ${branchAlias}`);
-    }
-
-    // Set outputs for the initial URL and state
-    core.setOutput("preview_url", url);
-    core.setOutput("deployment_state", state);
-
-    if (branchAlias) {
-      core.setOutput("branch_alias", branchAlias);
-    }
-
-    // If the deployment is already in a ready state, we're done
-    if (readyStates.includes(state)) {
-      core.info("Deployment is already ready!");
-      return;
-    }
-
-    // If the deployment is in an error state, fail the action
-    if (errorStates.includes(state)) {
-      throw new Error(`Deployment is in error state: ${state}`);
-    }
-
-    // Otherwise, start polling for status until ready
-    core.info("Starting to poll for deployment status...");
-    const finalState = await pollDeploymentStatus({
-      token,
-      teamId,
-      deploymentId,
-      maxTimeout,
-      pollingInterval,
-      readyStates,
-      errorStates,
-    });
-
-    core.info(`Final deployment state: ${finalState}`);
-    core.setOutput("deployment_state", finalState);
+    if (failure) core.setFailed(failure);
   } catch (error) {
     core.setFailed(error.message);
   }

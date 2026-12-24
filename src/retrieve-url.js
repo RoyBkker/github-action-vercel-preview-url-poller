@@ -1,112 +1,162 @@
-const core = require("@actions/core");
 const axios = require("axios");
 
+const API_URL = "https://api.vercel.com";
+const UNEXPECTED = "Vercel API sent an unexpected response";
+
 /**
- * Retrieves the preview URL from Vercel for the current branch
+ * Works out which deployment this workflow run is about: an exact host, the
+ * newest one on a branch, or the one built from a commit.
  */
-async function retrievePreviewUrl({
-  token,
-  teamId,
-  projectId,
-  matchPreviewUrl,
-}) {
-  const baseUrl = "https://api.vercel.com";
-
-  // Get the current branch name from the GitHub context
-  //   const branchName = github.context.ref.replace("refs/heads/", "");
-  //   core.info(`Looking for deployments for branch: ${branchName}`);
-
-  // Get the correct branch name from GitHub context
-  // First check if a branch name override is provided
-  const searchBranchName = process.env.SEARCH_BRANCH_NAME || "";
-
-  // Determine the default branch name based on event type
-  let defaultGithubBranch;
-  if (
-    process.env.GITHUB_EVENT_NAME === "pull_request" ||
-    process.env.GITHUB_EVENT_NAME === "pull_request_target"
-  ) {
-    // For pull requests, use GITHUB_HEAD_REF (the source branch)
-    defaultGithubBranch = process.env.GITHUB_HEAD_REF;
-  } else {
-    // For other events, use GITHUB_REF but strip off refs/heads/ prefix
-    defaultGithubBranch = process.env.GITHUB_REF.replace("refs/heads/", "");
-  }
-
-  // Use the override if provided, otherwise use the default branch name
-  const branchName =
-    searchBranchName.length > 0 ? searchBranchName : defaultGithubBranch;
-
-  core.info(`Looking for deployments for branch: ${branchName}`);
-
-  // Set up headers with auth token
-  const headers = {
-    Authorization: `Bearer ${token}`,
-  };
-
-  // Build the API URL
-  let apiUrl = `${baseUrl}/v6/deployments`;
-  const params = new URLSearchParams({
-    projectId: projectId,
-    limit: "100",
-  });
-
-  if (teamId) {
-    params.append("teamId", teamId);
-  }
-
-  apiUrl = `${apiUrl}?${params.toString()}`;
-
-  // Make the API request
-  const response = await axios.get(apiUrl, { headers });
-
-  if (!response.data || !response.data.deployments) {
-    throw new Error("No deployments found in Vercel response");
-  }
-
-  // Filter deployments by branch name (meta.githubCommitRef)
-  const deployments = response.data.deployments.filter((deployment) => {
-    return deployment.meta && deployment.meta.githubCommitRef === branchName;
-  });
-
-  if (deployments.length === 0) {
-    throw new Error(`No deployments found for branch: ${branchName}`);
-  }
-
-  let deployment = undefined;
-
-  // Try to find the deployment by matching the preview URL, if provided
+function resolveTarget({ env, event, matchPreviewUrl }) {
   if (matchPreviewUrl) {
-    // Remove the protocol prefix from the URL
-    const exactMatch = matchPreviewUrl.startsWith("https://")
-      ? matchPreviewUrl.slice(8)
-      : matchPreviewUrl;
+    const host = matchPreviewUrl
+      .replace(/^https?:\/\//, "")
+      .replace(/\/.*$/, "");
+    if (!host) {
+      throw new Error(`match_preview_url has no host: ${matchPreviewUrl}`);
+    }
+    return { host };
+  }
 
-    // Try to find the deployment with the exact URL match
-    deployment = deployments.find(
-      (deployment) => deployment.url === exactMatch,
+  if (env.SEARCH_BRANCH_NAME) {
+    return { branch: env.SEARCH_BRANCH_NAME };
+  }
+
+  const ref = env.GITHUB_REF || "";
+
+  if (event.pull_request) {
+    const { sha, ref: branch } = event.pull_request.head;
+    // On pull_request_target GITHUB_SHA is the base branch instead.
+    const mergeSha = ref.startsWith("refs/pull/") ? env.GITHUB_SHA : undefined;
+    return { sha, mergeSha, branch, acceptOtherPreviews: true };
+  }
+  // GITHUB_SHA is the default branch here, not the commit under test.
+  if (event.workflow_run) {
+    const { head_sha: sha, head_branch: branch } = event.workflow_run;
+    return { sha, branch };
+  }
+
+  if (event.issue?.pull_request) {
+    throw new Error(
+      "GitHub does not tell comment-triggered workflows which commit the pull request is on. " +
+        "Set the SEARCH_BRANCH_NAME environment variable to the pull request branch.",
     );
+  }
 
-    if (deployment === undefined) {
-      console.warn(
-        `No deployment found with exact URL match: ${exactMatch}. Falling back to most recent deployment.`,
+  const branch = ref.startsWith("refs/heads/")
+    ? ref.slice("refs/heads/".length)
+    : undefined;
+  return { sha: env.GITHUB_SHA, branch };
+}
+
+function describeTarget({ host, sha, branch }) {
+  if (host) return `URL ${host}`;
+  return [sha && `commit ${sha}`, branch && `branch ${branch}`]
+    .filter(Boolean)
+    .join(" on ");
+}
+
+function isOnBranch({ gitSource, meta }, branch) {
+  return [
+    gitSource?.ref,
+    meta?.githubCommitRef,
+    meta?.gitCommitRef,
+  ].includes(branch);
+}
+
+function newest(deployments) {
+  return deployments.sort((a, b) => b.createdAt - a.createdAt)[0];
+}
+
+function pickDeployment(deployments, { branch, acceptOtherPreviews }) {
+  if (!branch) return newest(deployments);
+
+  const own = newest(deployments.filter((d) => isOnBranch(d, branch)));
+  if (own || !acceptOtherPreviews) return own;
+
+  // Vercel can reuse another branch's deployment of the same commit.
+  return newest(
+    deployments.filter(
+      (d) => d.readyState === "READY" && d.target !== "production",
+    ),
+  );
+}
+
+function transientError(message) {
+  return Object.assign(new Error(message), { transient: true });
+}
+
+/** Errors worth retrying have `transient` set. */
+async function getFromVercel(path, { token, params, signal, hint }) {
+  try {
+    const { data } = await axios.get(`${API_URL}${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      params,
+      signal,
+    });
+    return data;
+  } catch (error) {
+    const status = error.response?.status;
+    if (status >= 400 && status < 500 && status !== 429) {
+      const reason = error.response.data?.error?.message || error.message;
+      throw new Error(
+        `Vercel API returned HTTP ${status}: ${reason}. Check ${hint}.`,
       );
     }
+    const reason = axios.isCancel(error) ? "no answer in time" : error.message;
+    throw transientError(`Vercel API request failed: ${reason}`);
   }
+}
 
-  // If no matching deployment is found, use the most recent deployment
-  if (deployment === undefined) {
-    // Sort by createdAt to get the most recent deployment
-    deployments.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-    deployment = deployments[0];
+/**
+ * Returns the deployment that matches the target, or null when Vercel has not
+ * created one yet.
+ */
+async function findDeployment({ token, teamId, projectId, target, timeoutMs }) {
+  const signal = AbortSignal.timeout(Math.ceil(timeoutMs));
+  const get = (path, params, hint) =>
+    getFromVercel(path, {
+      token,
+      params: { ...params, teamId: teamId || undefined },
+      signal,
+      hint,
+    });
+  const list = async (query) => {
+    const data = await get(
+      "/v7/deployments",
+      { projectId, ...query },
+      "vercel_token, vercel_project_id and vercel_team_id",
+    );
+    if (!Array.isArray(data?.deployments)) throw transientError(UNEXPECTED);
+    return data.deployments;
+  };
+
+  let deployment;
+  if (target.host) {
+    deployment = await get(
+      `/v13/deployments/${encodeURIComponent(target.host)}`,
+      {},
+      "match_preview_url, vercel_token and vercel_team_id",
+    );
+    if (!deployment?.readyState) throw transientError(UNEXPECTED);
+  } else if (target.sha) {
+    deployment = pickDeployment(await list({ sha: target.sha }), target);
+    // Deploys made inside the job record the merge commit that GitHub checked
+    // out, often with HEAD as the branch. No other pull request has it.
+    if (!deployment && target.mergeSha) {
+      deployment = newest(await list({ sha: target.mergeSha }));
+    }
+  } else {
+    deployment = newest(await list({ branch: target.branch }));
   }
+  if (!deployment) return null;
 
   return {
     url: deployment.url,
-    deploymentId: deployment.uid,
-    state: deployment.state,
+    state: deployment.readyState,
+    reason: deployment.errorMessage,
     branchAlias: deployment.meta?.branchAlias,
   };
 }
 
-module.exports = { retrievePreviewUrl };
+module.exports = { resolveTarget, describeTarget, findDeployment };

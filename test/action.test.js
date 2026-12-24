@@ -98,10 +98,10 @@ describe("choosing the deployment", () => {
     expect(result.outputs.url).toBe("https://reused.vercel.app");
   });
 
-  test.concurrent("ignores a cancelled build of the same commit on another branch", async () => {
+  test.concurrent.each(["other", "HEAD"])("ignores a cancelled build of the same commit on branch %s", async (branch) => {
     const cancelled = deployment("cancelled", {
       sha: "HEAD",
-      branch: "other",
+      branch,
       state: "CANCELED",
     });
     const result = await runAction({
@@ -344,12 +344,9 @@ describe("waiting", () => {
     expect(result.outputs).toEqual({});
   });
 
-  test.concurrent.each([
-    ["merge commit", "MERGE"],
-    ["head commit", "HEAD"],
-  ])("reports a failed deployment made in the job from the %s", async (_, sha) => {
+  test.concurrent("reports a failed deployment made in the job", async () => {
     const failed = deployment("failed", {
-      sha,
+      sha: "MERGE",
       branch: "HEAD",
       state: "ERROR",
     });

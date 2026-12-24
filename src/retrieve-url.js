@@ -74,13 +74,10 @@ function pickDeployment(deployments, { branch, acceptOtherPreviews }) {
   const own = newest(deployments.filter((d) => isOnBranch(d, branch)));
   if (own || !acceptOtherPreviews) return own;
 
-  // Vercel can reuse another branch's deployment of the same commit, and
-  // `vercel deploy` records HEAD when the job checked out a commit.
+  // Vercel can reuse another branch's deployment of the same commit.
   return newest(
     deployments.filter(
-      (d) =>
-        d.target !== "production" &&
-        (d.readyState === "READY" || isOnBranch(d, "HEAD")),
+      (d) => d.readyState === "READY" && d.target !== "production",
     ),
   );
 }

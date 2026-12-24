@@ -5,6 +5,7 @@ const {
   describeTarget,
   findDeployment,
 } = require("./retrieve-url");
+const github = require("./github");
 const { waitForDeployment } = require("./poll-status");
 
 function getPositiveNumber(name) {
@@ -26,23 +27,66 @@ function readEvent() {
   return path ? JSON.parse(fs.readFileSync(path, "utf8")) : {};
 }
 
+// Wider than target.pullRequest, which SEARCH_BRANCH_NAME and workflow_run drop.
+function isForPullRequest(event) {
+  return Boolean(
+    event.pull_request ||
+      event.issue?.pull_request ||
+      event.workflow_run?.event?.startsWith("pull_request"),
+  );
+}
+
+function vercelLookup(token, target) {
+  const projectId = core.getInput("vercel_project_id", { required: true });
+  const teamId = core.getInput("vercel_team_id");
+  return {
+    source: "the Vercel API",
+    find: ({ timeoutMs }) =>
+      findDeployment({ token, teamId, projectId, target, timeoutMs }),
+  };
+}
+
+function githubLookup(target, event) {
+  if (target.host) throw new Error("match_preview_url needs vercel_token");
+  const token = core.getInput("github_token", { required: true });
+  const projectName = core.getInput("vercel_project_name");
+  const seenProjects = new Set();
+  const pullRequest = isForPullRequest(event);
+  return {
+    source: "what Vercel reports to GitHub",
+    find: ({ timeoutMs }) =>
+      github.findDeployment({
+        token,
+        target: { ...target, pullRequest },
+        projectName,
+        seenProjects,
+        timeoutMs,
+      }),
+    explainNothingFound: () =>
+      github.explainNothingFound(projectName, seenProjects),
+  };
+}
+
 async function run() {
   try {
-    const token = core.getInput("vercel_token", { required: true });
-    const projectId = core.getInput("vercel_project_id", { required: true });
-    const teamId = core.getInput("vercel_team_id");
-
+    const event = readEvent();
     const target = resolveTarget({
       env: process.env,
-      event: readEvent(),
+      event,
       matchPreviewUrl: core.getInput("match_preview_url"),
     });
+    const vercelToken = core.getInput("vercel_token");
+    const { source, find, explainNothingFound } = vercelToken
+      ? vercelLookup(vercelToken, target)
+      : githubLookup(target, event);
     const description = describeTarget(target);
-    core.info(`Waiting for the Vercel deployment of ${description}`);
+    core.info(
+      `Waiting for the Vercel deployment of ${description}, using ${source}`,
+    );
 
     const { deployment, failure } = await waitForDeployment({
-      find: ({ timeoutMs }) =>
-        findDeployment({ token, teamId, projectId, target, timeoutMs }),
+      find,
+      explainNothingFound,
       description,
       readyStates: getStates("deployment_ready_states"),
       errorStates: getStates("deployment_error_states"),

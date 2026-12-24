@@ -7,16 +7,23 @@ branding:
 
 inputs:
   vercel_token:
-    description: "Vercel API token"
-    required: true
+    description: "Vercel API token. Leave empty to read what Vercel reports to GitHub instead"
+    required: false
   vercel_team_id:
-    description: "Vercel team ID"
+    description: "Vercel team ID. Only used with vercel_token"
     required: false
   vercel_project_id:
-    description: "Vercel project ID"
-    required: true
+    description: "Vercel project ID. Required with vercel_token, unused without it"
+    required: false
+  github_token:
+    description: "Token that reads commit statuses and deployments. Only used without vercel_token"
+    required: false
+    default: "${{ github.token }}"
+  vercel_project_name:
+    description: "Vercel project name, needed when several projects deploy this repository. Only used without vercel_token"
+    required: false
   match_preview_url:
-    description: "URL of the deployment to wait for, such as the output of vercel deploy. Skips the commit lookup"
+    description: "URL of the deployment to wait for, such as the output of vercel deploy. Skips the commit lookup. Needs vercel_token"
     required: false
   max_timeout:
     description: "Maximum time in seconds to find the deployment and wait for it"
@@ -43,7 +50,7 @@ outputs:
   deployment_state:
     description: "Current state of the deployment"
   branch_alias:
-    description: "Branch alias URL (if available)"
+    description: "Branch alias URL (if available). Only set with vercel_token"
 
 runs:
   using: "node24"

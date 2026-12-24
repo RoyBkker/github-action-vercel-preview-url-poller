@@ -4,13 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a GitHub Action that retrieves Vercel preview deployment URLs and actively polls deployment status until ready. Unlike traditional webhook-based approaches, this action uses active polling of Vercel's API to ensure deployments are fully ready before proceeding with CI/CD workflows.
+This is a GitHub Action that waits for the Vercel deployment of the commit under test and outputs its URL. By default it reads what Vercel posts to GitHub, so it needs no configuration. With `vercel_token` it asks Vercel's API instead.
 
 ## Core Architecture
 
 1. **Entry point** (`src/index.js`): reads and validates inputs, runs the wait, sets outputs, and fails the step when `waitForDeployment` returns a `failure`.
-2. **Choosing the deployment** (`src/retrieve-url.js`): `resolveTarget` turns the workflow event into a target, and `findDeployment` fetches the newest deployment that matches it, or `null`.
-3. **Waiting** (`src/poll-status.js`): one loop calls `findDeployment` until the state is ready, has failed, or `max_timeout` is reached. Errors with `transient` set are retried.
+2. **Choosing the deployment** (`src/retrieve-url.js`): `resolveTarget` turns the workflow event into a target, and `findDeployment` asks Vercel's API for the newest deployment that matches it, or `null`.
+3. **Lookup without a Vercel token** (`src/github.js`): does the same through GitHub, with one GraphQL request per poll.
+4. **Waiting** (`src/poll-status.js`): one loop calls the lookup until the state is ready, has failed, or `max_timeout` is reached. Errors with `transient` set are retried.
 
 ## Choosing the Deployment
 
@@ -25,6 +26,15 @@ This is a GitHub Action that retrieves Vercel preview deployment URLs and active
 
 Never match on the branch alone by default: right after a push it returns the previous commit's preview. The branch still matters, because one commit can have a preview and a production deployment. Push runs need both to match. Pull request runs prefer their own branch, then accept a ready preview of the same commit from another branch, never production. The merge commit belongs to one pull request, so its newest deployment counts in any state and on any branch.
 
+## Reading Vercel's Reports on GitHub
+
+Vercel posts two things, and `src/github.js` needs both:
+
+- A commit status, `Vercel` or `Vercel – <project>` (en dash) when the repository has several projects. It exists from the start of the build. Skipped builds are a `SUCCESS` here, told apart only by their description, and blocked forks are a `FAILURE`.
+- A GitHub deployment, `Preview` or `Production` with the same suffix. It has the URL, but only appears when the build ends, and never for a build that the Ignored Build Step skipped.
+
+Some repositories have only one of the two. Never report ready without a URL, and never guess between projects: they can report minutes apart, so the first one seen may be the wrong site.
+
 ## Development Commands
 
 ```bash
@@ -34,7 +44,7 @@ pnpm install
 # Build the action (compiles src/ into dist/index.js using @vercel/ncc)
 npm run build
 
-# Build, then test dist/index.js against a fake Vercel API
+# Build, then test dist/index.js against fake Vercel and GitHub APIs
 npm test
 
 # Prepare for release (builds automatically)
@@ -43,15 +53,17 @@ npm run prepare
 
 ## Testing the Action
 
-`test/fake-vercel.js` runs the bundled `dist/index.js` as a child process, the way GitHub does, and serves `api.vercel.com` locally. Tests assert exit codes, outputs and requests, not internals.
+`test/fake-vercel.js` runs the bundled `dist/index.js` as a child process, the way GitHub does, and serves `api.vercel.com` and GitHub's GraphQL API locally. Tests assert exit codes, outputs and requests, not internals.
 
-## Vercel API Endpoints
+## API Endpoints
 
-The action uses two Vercel API endpoints:
+Without `vercel_token`: `POST $GITHUB_GRAPHQL_URL`, which needs `deployments: read` and `statuses: read`. The workflow token gets 1,000 points an hour per repository and each poll costs 1, so keep it to one request.
+
+With `vercel_token`:
 - **List deployments**: `GET /v7/deployments?projectId={id}&sha={sha}` - finds the deployments of a commit (`branch={branch}` with `SEARCH_BRANCH_NAME`)
 - **Get deployment**: `GET /v13/deployments/{host}` - used only for `match_preview_url`
 
-Both require Bearer token authentication via `Authorization` header.
+All of them use Bearer token authentication via `Authorization` header.
 
 ## Deployment States
 

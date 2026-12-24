@@ -24,12 +24,44 @@ function matches(deployment, query) {
   );
 }
 
+// Answers as GitHub's GraphQL API does for the one query the action sends.
+function answerGraphql(commits, { variables, query }, send) {
+  if (`${variables.owner}/${variables.name}` !== "octo/app") {
+    return send(200, {
+      data: { repository: null },
+      errors: [{ type: "NOT_FOUND", message: "Could not resolve repository" }],
+    });
+  }
+  const commit = commits[variables.rev];
+  const oldestFirst = !/direction:\s*DESC/.test(query);
+  const object = commit && {
+    status: commit.statuses ? { contexts: commit.statuses } : null,
+    deployments: {
+      nodes: [...(commit.deployments ?? [])].sort(
+        (a, b) => (oldestFirst ? 1 : -1) * (a.createdAt - b.createdAt),
+      ),
+    },
+  };
+  send(200, { data: { repository: { object: object ?? null } } });
+}
+
 /**
  * `deployments` is a list, or a function of the request number for state that
  * changes while the action waits. `respond` can take over a request.
+ *
+ * Passing `commits` instead runs the action without vercel_token: GitHub then
+ * answers, with the statuses and deployments it has per revision.
  */
-async function runAction({ deployments, respond, inputs, env, event }) {
+async function runAction({
+  deployments,
+  commits,
+  respond,
+  inputs,
+  env,
+  event,
+}) {
   let requests = 0;
+  const calls = [];
   const server = http.createServer((req, res) => {
     requests += 1;
     const send = (status, body) => {
@@ -39,14 +71,25 @@ async function runAction({ deployments, respond, inputs, env, event }) {
     if (respond?.(requests, send, res)) return;
 
     const { pathname, searchParams } = new URL(req.url, "http://fake");
+    calls.push({ path: pathname, authorization: req.headers.authorization });
+    if (commits && pathname === "/graphql") {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const all =
+          typeof commits === "function" ? commits(requests) : commits;
+        answerGraphql(all, JSON.parse(body), send);
+      });
+      return;
+    }
     const all =
       typeof deployments === "function" ? deployments(requests) : deployments;
-    if (pathname === "/v7/deployments") {
+    if (pathname === "/v7/deployments" && all) {
       return send(200, {
         deployments: all.filter((d) => matches(d, searchParams)),
       });
     }
-    const found = all.find((d) => pathname === `/v13/deployments/${d.url}`);
+    const found = all?.find((d) => pathname === `/v13/deployments/${d.url}`);
     return found
       ? send(200, found)
       : send(404, { error: { message: "Deployment not found" } });
@@ -61,8 +104,9 @@ async function runAction({ deployments, respond, inputs, env, event }) {
 
   const allInputs = {
     ...DEFAULT_INPUTS,
-    vercel_token: "token",
-    vercel_project_id: "prj_1",
+    ...(commits
+      ? { github_token: "gh-secret" }
+      : { vercel_token: "token", vercel_project_id: "prj_1" }),
     max_timeout: "1",
     polling_interval: "0.1",
     ...inputs,
@@ -78,6 +122,8 @@ async function runAction({ deployments, respond, inputs, env, event }) {
       FAKE_API_PORT: String(server.address().port),
       GITHUB_EVENT_PATH: eventPath,
       GITHUB_OUTPUT: outputPath,
+      GITHUB_REPOSITORY: "octo/app",
+      GITHUB_GRAPHQL_URL: `http://127.0.0.1:${server.address().port}/graphql`,
       ...env,
       ...inputEnv,
     },
@@ -99,7 +145,7 @@ async function runAction({ deployments, respond, inputs, env, event }) {
   server.close();
   fs.rmSync(dir, { recursive: true });
 
-  return { exitCode, outputs, log, requests, seconds };
+  return { exitCode, outputs, log, requests, calls, seconds };
 }
 
 module.exports = { runAction };

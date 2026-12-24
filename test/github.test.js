@@ -1,0 +1,426 @@
+const { runAction } = require("./fake-vercel");
+
+let clock = 0;
+function deployment(
+  name,
+  { environment = "Preview", state = "SUCCESS", description, login = "vercel" } = {},
+) {
+  clock += 1;
+  return {
+    environment,
+    createdAt: clock,
+    creator: { login },
+    latestStatus: state && {
+      state,
+      description,
+      environmentUrl: `https://${name}.vercel.app`,
+    },
+  };
+}
+
+function status(
+  state = "SUCCESS",
+  {
+    context = "Vercel",
+    description = "Deployment has completed",
+    login = "vercel",
+  } = {},
+) {
+  return { context, state, description, creator: { login } };
+}
+
+const preview = deployment("preview");
+const production = deployment("production", { environment: "Production" });
+const ready = { statuses: [status()], deployments: [preview] };
+
+const pullRequest = {
+  event: { pull_request: { head: { sha: "HEAD", ref: "feature" } } },
+  env: { GITHUB_SHA: "MERGE", GITHUB_REF: "refs/pull/7/merge" },
+};
+const onDefaultBranch = { GITHUB_SHA: "MAIN", GITHUB_REF: "refs/heads/main" };
+
+const onPullRequest = (commit, options) =>
+  runAction({ ...pullRequest, commits: { HEAD: commit }, ...options });
+const onPush = (commit, options) =>
+  runAction({ env: onDefaultBranch, commits: { MAIN: commit }, ...options });
+
+function expectUrl(result, name) {
+  expect(result.log).not.toContain("undefined");
+  expect(result.exitCode).toBe(0);
+  expect(result.outputs).toEqual({
+    url: `https://${name}.vercel.app`,
+    preview_url: `${name}.vercel.app`,
+    deployment_state: "READY",
+  });
+}
+
+describe("looking up on GitHub", () => {
+  test.concurrent("needs no inputs and asks only GitHub, with the workflow token", async () => {
+    const result = await onPullRequest(ready);
+    expectUrl(result, "preview");
+    expect(result.calls).toEqual([
+      { path: "/graphql", authorization: "Bearer gh-secret" },
+    ]);
+    expect(result.log.split("\n")[0]).toContain("what Vercel reports to GitHub");
+  });
+
+  test.concurrent("says when it uses the Vercel API instead", async () => {
+    const result = await runAction({ ...pullRequest, deployments: [] });
+    expect(result.log.split("\n")[0]).toContain("using the Vercel API");
+    expect(result.log).not.toContain("reported anything to GitHub");
+  });
+
+  test.concurrent("waits from nothing through PENDING to READY", async () => {
+    const result = await runAction({
+      ...pullRequest,
+      commits: (request) => ({
+        HEAD: [{}, {}, { statuses: [status("PENDING")] }, ready][
+          Math.min(request, 4) - 1
+        ],
+      }),
+    });
+    expectUrl(result, "preview");
+    expect(result.log).toContain("No deployment for commit HEAD");
+    expect(result.log).toContain("is BUILDING");
+  });
+
+  test.concurrent("waits for a redeploy of a commit that already has a deployment", async () => {
+    const redeploy = deployment("redeploy");
+    const result = await runAction({
+      ...pullRequest,
+      commits: (request) => ({
+        HEAD:
+          request < 3
+            ? { statuses: [status("PENDING")], deployments: [preview] }
+            : { statuses: [status()], deployments: [preview, redeploy] },
+      }),
+    });
+    expectUrl(result, "redeploy");
+    expect(result.requests).toBe(3);
+  });
+
+  test.concurrent("works when the repository has commit statuses turned off", async () => {
+    const result = await onPullRequest({ deployments: [preview] });
+    expectUrl(result, "preview");
+  });
+
+  test.concurrent("ignores statuses and deployments from other apps and users", async () => {
+    const result = await onPullRequest({
+      statuses: [
+        status("PENDING", { context: "Vercel CI" }),
+        status("FAILURE", { context: "netlify", login: "netlify" }),
+        status("PENDING", { login: "somebody" }),
+        status("FAILURE", { context: "Vercel – fake", login: "somebody" }),
+      ],
+      deployments: [
+        preview,
+        deployment("netlify", { login: "netlify" }),
+        deployment("release", { environment: "npm – release", login: "somebody" }),
+      ],
+    });
+    expectUrl(result, "preview");
+  });
+
+  test.concurrent("reads the branch tip for SEARCH_BRANCH_NAME", async () => {
+    const result = await runAction({
+      env: { ...onDefaultBranch, SEARCH_BRANCH_NAME: "feature" },
+      commits: { "refs/heads/feature": ready },
+    });
+    expectUrl(result, "preview");
+  });
+});
+
+describe("preview or production", () => {
+  const both = { deployments: [preview, deployment("live", { environment: "Production" })] };
+
+  test.concurrent.each([
+    ["a pull request", pullRequest],
+    [
+      "a pull request with SEARCH_BRANCH_NAME",
+      { ...pullRequest, env: { SEARCH_BRANCH_NAME: "feature" } },
+    ],
+    [
+      "workflow_run after a pull request",
+      {
+        env: onDefaultBranch,
+        event: {
+          workflow_run: {
+            event: "pull_request",
+            head_sha: "HEAD",
+            head_branch: "feature",
+          },
+        },
+      },
+    ],
+  ])("never gives %s the production deployment", async (_, run) => {
+    const commits = (commit) => ({ HEAD: commit, "refs/heads/feature": commit });
+    expectUrl(await runAction({ ...run, commits: commits(both) }), "preview");
+
+    const onlyProduction = await runAction({
+      ...run,
+      commits: commits({ deployments: [production] }),
+    });
+    expect(onlyProduction.exitCode).toBe(1);
+    expect(onlyProduction.outputs).toEqual({});
+  });
+
+  test.concurrent("prefers production on other runs, even over a newer preview", async () => {
+    const result = await onPush({
+      deployments: [production, deployment("later")],
+    });
+    expectUrl(result, "production");
+  });
+
+  test.concurrent("falls back to the other deployments on other runs", async () => {
+    const result = await onPush({
+      deployments: [
+        preview,
+        deployment("staging", { environment: "staging" }),
+      ],
+    });
+    expectUrl(result, "staging");
+  });
+});
+
+describe("several Vercel projects", () => {
+  const web = {
+    statuses: [
+      status("SUCCESS", { context: "Vercel – web" }),
+      status("PENDING", { context: "Vercel – docs" }),
+    ],
+    deployments: [
+      deployment("web", { environment: "Preview – web" }),
+      deployment("docs", { environment: "Preview – docs" }),
+    ],
+  };
+
+  test.concurrent("fails at once and lists the names when none is chosen", async () => {
+    const result = await onPullRequest(web);
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toBe(1);
+    expect(result.outputs).toEqual({});
+    expect(result.log).toMatch(/vercel_project_name.*web, docs/);
+  });
+
+  test.concurrent("looks only at the chosen project", async () => {
+    const result = await onPullRequest(web, {
+      inputs: { vercel_project_name: "web" },
+    });
+    expectUrl(result, "web");
+  });
+
+  test.concurrent("keeps to the chosen project's production", async () => {
+    const result = await onPush(
+      {
+        deployments: [
+          deployment("web", { environment: "Production – web" }),
+          deployment("docs", { environment: "Production – docs" }),
+        ],
+      },
+      { inputs: { vercel_project_name: "web" } },
+    );
+    expectUrl(result, "web");
+  });
+
+  test.concurrent("uses the only project there is, whatever name is set", async () => {
+    const result = await onPullRequest(ready, {
+      inputs: { vercel_project_name: "anything" },
+    });
+    expectUrl(result, "preview");
+  });
+
+  test.concurrent("names the projects it did see when the chosen one never shows up", async () => {
+    const result = await onPullRequest(web, {
+      inputs: { vercel_project_name: "wbe" },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.log).toMatch(/Timed out.*wbe.*web, docs/);
+    expect(result.log).not.toContain("reported anything");
+  });
+});
+
+describe("without a deployment", () => {
+  test.concurrent.each([
+    ["FAILURE", "Authorization required to deploy.", "ERROR"],
+    ["ERROR", "Deployment has failed", "ERROR"],
+    ["SUCCESS", "Canceled by Ignored Build Step", "CANCELED"],
+    ["SUCCESS", "Skipped - Not affected", "CANCELED"],
+  ])("reads status %s (%s) as %s", async (state, description, expected) => {
+    const result = await onPullRequest({
+      statuses: [status(state, { description })],
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toBe(1);
+    expect(result.log).toContain(`is ${expected}: ${description}`);
+    expect(result.log).not.toContain("undefined");
+    expect(result.outputs).toEqual({ deployment_state: expected });
+  });
+
+  test.concurrent("never counts a completed build without a URL as ready", async () => {
+    const result = await onPullRequest({ statuses: [status()] });
+    expect(result.exitCode).toBe(1);
+    expect(result.outputs).toEqual({ deployment_state: "BUILDING" });
+    expect(result.log).toMatch(/Timed out.*still BUILDING: Vercel finished.*vercel_token/);
+    expect(result.log).not.toContain("undefined");
+  });
+
+  test.concurrent("says Vercel reported nothing when it times out empty-handed", async () => {
+    const result = await onPullRequest({});
+    expect(result.exitCode).toBe(1);
+    expect(result.log).toMatch(
+      /Timed out.*No deployment found for commit HEAD.*not reported anything to GitHub.*vercel_token/,
+    );
+  });
+});
+
+describe("deployment states", () => {
+  test.concurrent.each([
+    ["FAILURE", "ERROR"],
+    ["ERROR", "ERROR"],
+    ["INACTIVE", "CANCELED"],
+  ])("reads %s as %s", async (state, expected) => {
+    const result = await onPullRequest({
+      deployments: [deployment("bad", { state, description: "Why" })],
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toBe(1);
+    expect(result.log).toContain(`bad.vercel.app is ${expected}: Why`);
+    expect(result.outputs).toMatchObject({ deployment_state: expected });
+  });
+
+  test.concurrent.each(["IN_PROGRESS", "QUEUED", null])("keeps waiting on %s", async (state) => {
+    const result = await onPullRequest({
+      deployments: [deployment("busy", { state })],
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.log).toContain("is still BUILDING");
+    expect(result.log).not.toContain("undefined");
+  });
+
+  test.concurrent("does not count a successful deployment without a URL as ready", async () => {
+    const bare = deployment("bare");
+    bare.latestStatus.environmentUrl = null;
+    const result = await onPullRequest({ deployments: [bare] });
+    expect(result.exitCode).toBe(1);
+    expect(result.outputs).toEqual({ deployment_state: "BUILDING" });
+    expect(result.log).not.toContain("undefined");
+  });
+
+  test.concurrent("keeps honouring deployment_ready_states", async () => {
+    const result = await onPullRequest(
+      { statuses: [status("SUCCESS", { description: "Canceled by Ignored Build Step" })] },
+      { inputs: { deployment_ready_states: "READY,CANCELED" } },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.outputs).toEqual({ deployment_state: "CANCELED" });
+  });
+});
+
+describe("when GitHub does not answer properly", () => {
+  const answerFirst = (answer) => (request, send, res) => {
+    if (request > 1) return false;
+    answer(send, res);
+    return true;
+  };
+
+  test.concurrent.each([
+    ["HTTP 429", (send) => send(429, {})],
+    ["a rate limit as HTTP 403", (send) => send(403, { message: "You have exceeded a secondary rate limit" })],
+    ["a RATE_LIMITED error", (send) => send(200, { errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] })],
+    ["HTTP 502", (send) => send(502, {})],
+    ["an unknown error", (send) => send(200, { errors: [{ message: "Something went wrong" }] })],
+    ["a page that is not JSON", (send) => send(200, "<html>")],
+    ["an empty answer", (send) => send(200, {})],
+    [
+      "partial data with an error",
+      (send) =>
+        send(200, {
+          data: {
+            repository: {
+              object: { status: { contexts: [status("FAILURE")] }, deployments: { nodes: [] } },
+            },
+          },
+          errors: [{ message: "Timed out on deployments" }],
+        }),
+    ],
+    [
+      "an answer that breaks off",
+      (_, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.write('{"data":');
+        setTimeout(() => res.destroy(), 20);
+      },
+    ],
+  ])("tries again after %s", async (_, answer) => {
+    const result = await onPullRequest(ready, { respond: answerFirst(answer) });
+    expectUrl(result, "preview");
+    expect(result.log).toContain("Trying again");
+  });
+
+  test.concurrent.each([
+    ["HTTP 401", (send) => send(401, { message: "Bad credentials" }), "Check github_token"],
+    ["HTTP 403", (send) => send(403, { message: "Resource not accessible by integration" }), "permissions"],
+    [
+      "FORBIDDEN",
+      (send) => send(200, { data: { repository: null }, errors: [{ type: "FORBIDDEN", message: "Resource not accessible by integration" }] }),
+      "permissions",
+    ],
+    [
+      "NOT_FOUND",
+      (send) => send(200, { data: { repository: null }, errors: [{ type: "NOT_FOUND", message: "Could not resolve repository" }] }),
+      "permissions",
+    ],
+  ])("stops at once on %s", async (_, answer, advice) => {
+    const result = await onPullRequest(ready, { respond: answerFirst(answer) });
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toBe(1);
+    expect(result.log).toContain(advice);
+    if (advice === "permissions") {
+      expect(result.log).toContain("deployments: read");
+      expect(result.log).toContain("statuses: read");
+    }
+    expect(result.log).not.toContain("gh-secret");
+  });
+
+  test.concurrent("stops near max_timeout when GitHub never answers, without claiming Vercel is silent", async () => {
+    const result = await onPullRequest(ready, { respond: () => true });
+    expect(result.exitCode).toBe(1);
+    expect(result.log).toContain("Timed out after 1 seconds");
+    expect(result.log).toContain("GitHub API request failed: no answer in time");
+    expect(result.log).not.toContain("reported anything");
+    expect(result.log).not.toContain("gh-secret");
+    expect(result.seconds).toBeLessThan(4);
+  });
+});
+
+describe("inputs", () => {
+  test.concurrent("match_preview_url needs vercel_token", async () => {
+    const result = await onPullRequest(ready, {
+      inputs: { match_preview_url: "https://preview.vercel.app" },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toBe(0);
+    expect(result.log).toContain("match_preview_url needs vercel_token");
+  });
+
+  test.concurrent("vercel_token still needs vercel_project_id", async () => {
+    const result = await runAction({
+      ...pullRequest,
+      deployments: [],
+      inputs: { vercel_project_id: "" },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toBe(0);
+    expect(result.log).toContain("vercel_project_id");
+  });
+
+  test.concurrent("never logs a token", async () => {
+    const github = await onPullRequest(ready);
+    const vercel = await runAction({
+      ...pullRequest,
+      deployments: [],
+      inputs: { vercel_token: "vc-secret", github_token: "gh-secret" },
+    });
+    expect(github.log + vercel.log).not.toMatch(/gh-secret|vc-secret/);
+  });
+});

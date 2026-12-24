@@ -152,7 +152,7 @@ function explainNothingFound(projectName, seenProjects) {
   if (projectName && seenProjects.size) {
     return `Nothing for vercel_project_name ${projectName}. Vercel reported these projects: ${[...seenProjects].join(", ")}`;
   }
-  return "Vercel has not reported anything to GitHub for it. A project that is deployed another way needs vercel_token";
+  return "Vercel has not reported anything to GitHub for it. Check that the job has `deployments: read` and `statuses: read`. A project that is deployed another way needs vercel_token";
 }
 
 module.exports = { findDeployment, explainNothingFound };

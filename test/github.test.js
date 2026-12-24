@@ -140,6 +140,13 @@ describe("preview or production", () => {
       { ...pullRequest, env: { SEARCH_BRANCH_NAME: "feature" } },
     ],
     [
+      "a comment on a pull request with SEARCH_BRANCH_NAME",
+      {
+        env: { ...onDefaultBranch, SEARCH_BRANCH_NAME: "feature" },
+        event: { issue: { pull_request: {} } },
+      },
+    ],
+    [
       "workflow_run after a pull request",
       {
         env: onDefaultBranch,
@@ -200,6 +207,15 @@ describe("several Vercel projects", () => {
     expect(result.requests).toBe(1);
     expect(result.outputs).toEqual({});
     expect(result.log).toMatch(/vercel_project_name.*web, docs/);
+  });
+
+  test.concurrent("does not assume that the only project seen so far is the only one", async () => {
+    const result = await onPullRequest({
+      deployments: [deployment("docs", { environment: "Preview – docs" })],
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.outputs).toEqual({});
+    expect(result.log).toMatch(/vercel_project_name.*docs/);
   });
 
   test.concurrent("looks only at the chosen project", async () => {

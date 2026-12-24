@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This is a GitHub Action that waits for the Vercel deployment of the commit under test and outputs its URL. By default it reads what Vercel posts to GitHub, so it needs no configuration. With `vercel_token` it asks Vercel's API instead.
 
+`vercel_token` defaults to `none` in `action.yml`. The runner passes both a missing secret and an input without a default as an empty string. The default keeps them apart, so a fork pull request with an empty secret fails instead of switching to the GitHub lookup.
+
 ## Core Architecture
 
 1. **Entry point** (`src/index.js`): reads and validates inputs, runs the wait, sets outputs, and fails the step when `waitForDeployment` returns a `failure`.

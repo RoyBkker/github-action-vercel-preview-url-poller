@@ -503,13 +503,28 @@ describe("inputs", () => {
     expect(result.log).toContain("match_preview_url needs vercel_token");
   });
 
-  test.concurrent("an empty vercel_token next to a project id is a mistake, as in v2.0.0", async () => {
-    const result = await onPullRequest(ready, {
-      inputs: { vercel_project_id: "prj_1" },
+  test.concurrent.each([
+    ["an empty vercel_token", { vercel_token: "", vercel_project_id: "" }, /vercel_token is empty.*Dependabot.*remove vercel_token/],
+    ["an empty vercel_token next to a project id", { vercel_token: "", vercel_project_id: "prj_1" }, /vercel_token is empty.*Dependabot.*vercel_project_id/],
+    ["a project id without vercel_token", { vercel_project_id: "prj_1" }, /vercel_project_id needs vercel_token/],
+  ])("fails on %s, as v2.0.0 did", async (_, inputs, message) => {
+    const result = await onPullRequest(ready, { inputs });
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toBe(0);
+    expect(result.outputs).toEqual({});
+    expect(result.log).toMatch(message);
+  });
+
+  test.concurrent("points deployment_status runs to the URL they already have", async () => {
+    const result = await runAction({
+      env: { GITHUB_SHA: "HEAD", GITHUB_REF: "" },
+      event: { deployment: { environment: "Preview" }, deployment_status: {} },
+      commits: { HEAD: { deployments: [preview, production] } },
     });
     expect(result.exitCode).toBe(1);
     expect(result.requests).toBe(0);
-    expect(result.log).toMatch(/vercel_token is empty.*Dependabot.*vercel_project_id/);
+    expect(result.outputs).toEqual({});
+    expect(result.log).toContain("github.event.deployment_status.environment_url");
   });
 
   test.concurrent("vercel_token still needs vercel_project_id", async () => {

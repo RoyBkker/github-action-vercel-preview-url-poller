@@ -52,7 +52,7 @@ Without a token, the action reads the commit status and the deployment that Verc
 
 - your workflow runs `vercel deploy` itself, because those deployments are not posted to GitHub
 - the action times out and says that Vercel has not reported a URL to GitHub
-- it runs on pushes, and Vercel deploys production from a branch that is not your default branch on GitHub
+- it runs on pushes, and Vercel deploys production from a branch that is not your default branch on GitHub. Without a token, such a run can pass on the wrong deployment
 - you use `match_preview_url`, or the `branch_alias` output
 
 ```yaml
@@ -171,7 +171,7 @@ These four are for [asking Vercel directly](#when-you-need-a-vercel-token):
 
 Vercel does not build a pull request from a fork until someone on your team authorizes it. The action then fails and says so. Authorize the build and run the job again.
 
-You may not need this action at all. Vercel can start a workflow itself through [`repository_dispatch`](https://vercel.com/docs/git/vercel-for-github#repository-dispatch-events), which costs no waiting minutes. Those runs use the workflow file on your default branch, and you report the result back to the pull request yourself.
+You may not need this action at all. Vercel can start a workflow itself through [`repository_dispatch`](https://vercel.com/docs/git/vercel-for-github#repository-dispatch-events), which costs no waiting minutes. Those runs use the workflow file on your default branch, and you report the result back to the pull request yourself. A workflow that runs on `deployment_status` already has the URL in `github.event.deployment_status.environment_url`.
 
 ## Moving from wait-for-vercel-preview
 

@@ -7,8 +7,9 @@ branding:
 
 inputs:
   vercel_token:
-    description: "Vercel API token. Leave empty to read what Vercel reports to GitHub instead"
+    description: "Vercel API token. Leave this input out to read what Vercel reports to GitHub instead"
     required: false
+    default: "none"
   vercel_team_id:
     description: "Vercel team ID. Only used with vercel_token"
     required: false

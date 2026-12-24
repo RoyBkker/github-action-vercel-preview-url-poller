@@ -8,6 +8,10 @@ const {
 const github = require("./github");
 const { waitForDeployment } = require("./poll-status");
 
+// The default in action.yml. GitHub passes a missing secret as "", so without
+// this default it would look the same as an input that was never set.
+const NO_TOKEN = "none";
+
 function getPositiveNumber(name) {
   const value = Number(core.getInput(name));
   if (!(value > 0)) throw new Error(`${name} must be a number above 0`);
@@ -50,8 +54,12 @@ function githubLookup(target, event) {
   if (target.host) throw new Error("match_preview_url needs vercel_token");
   if (core.getInput("vercel_project_id")) {
     throw new Error(
-      "vercel_token is empty. GitHub does not pass secrets to pull requests from forks or Dependabot. " +
-        "To read what Vercel reports to GitHub instead, remove vercel_project_id",
+      "vercel_project_id needs vercel_token. To read what Vercel reports to GitHub instead, remove vercel_project_id",
+    );
+  }
+  if (event.deployment_status) {
+    throw new Error(
+      "This run already has its URL in github.event.deployment_status.environment_url. Use that instead of this action",
     );
   }
   const token = core.getInput("github_token", { required: true });
@@ -82,9 +90,16 @@ async function run() {
       matchPreviewUrl: core.getInput("match_preview_url"),
     });
     const vercelToken = core.getInput("vercel_token");
-    const { source, find, explainNothingFound } = vercelToken
-      ? vercelLookup(vercelToken, target)
-      : githubLookup(target, event);
+    if (!vercelToken) {
+      throw new Error(
+        "vercel_token is empty. GitHub does not pass secrets to pull requests from forks or Dependabot. " +
+          "To read what Vercel reports to GitHub instead, remove vercel_token and vercel_project_id",
+      );
+    }
+    const { source, find, explainNothingFound } =
+      vercelToken === NO_TOKEN
+        ? githubLookup(target, event)
+        : vercelLookup(vercelToken, target);
     const description = describeTarget(target);
     core.info(
       `Waiting for the Vercel deployment of ${description}, using ${source}`,

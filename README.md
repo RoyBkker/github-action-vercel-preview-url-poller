@@ -1,254 +1,162 @@
-# Vercel Preview URL with Status Polling GitHub Action
+# Wait for Vercel Preview Deployment
 
-A reliable GitHub Action that retrieves Vercel preview deployment URLs and actively polls the deployment status until your Vercel preview environment is fully ready before proceeding with your CI/CD workflow.
-
-## 🚀 Key Benefits
-
-- **No Deployment Status Event Required**: Unlike traditional methods that rely on GitHub's `deployment_status` event, this action actively polls Vercel's API for real-time status updates. This means:
-
-  - Works with any Vercel deployment workflow
-  - No need to configure special deployment hooks
-  - More reliable than webhook-based solutions
-  - Can be used with both preview and production deployments
-  - Compatible with custom deployment configurations
-
-- **Prevent Flaky E2E Tests**: Ensures your end-to-end tests or integration tests don't run against partially-deployed Vercel previews
-- **Reliable CI/CD Automation**: Only proceed when your Vercel preview deployment is actually ready to be used
-- **Branch Alias Support**: Automatically get both the standard Vercel preview URL and branch alias URL (if configured)
-- **Configurable Timeout Settings**: Set custom polling intervals and maximum wait times for deployment completion
-- **Flexible Deployment Status Handling**: Define your own success/failure deployment states for custom workflows
-
-## 🔍 How It Works
-
-This GitHub Action performs three key operations in your CI/CD pipeline:
-
-1. **Retrieves the latest Vercel deployment** for your project and branch using the Vercel API
-2. **Extracts the preview URL and deployment ID** from the Vercel deployment data
-3. **Polls the Vercel deployment status API** until the deployment reaches a ready state (or times out)
-
-## 📋 Usage Examples
-
-### Example 1: Basic Pull Request Workflow
+A GitHub Action that waits until Vercel has deployed the commit you are testing, then gives you its URL. Use it before Playwright, Cypress, Lighthouse or anything else that needs a live preview.
 
 ```yaml
+name: E2E
+on: pull_request
+
 jobs:
-  deploy-and-test:
+  e2e:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          # The commit Vercel builds. The default is a merge with the base branch.
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
 
-      # Your Vercel deployment step here...
-
-      - name: Get Vercel Preview URL and wait for deployment
-        uses: RoyBkker/github-action-vercel-preview-url-poller@v1
-        id: vercel_deployment
+      - uses: RoyBkker/github-action-vercel-preview-url-poller@v2
+        id: vercel
         with:
           vercel_token: ${{ secrets.VERCEL_TOKEN }}
-          vercel_project_id: "prj_your_project_id"
-          max_timeout: 300 # 5 minutes max timeout
-          polling_interval: 5 # Check deployment status every 5 seconds
-          deployment_ready_states: "READY,CANCELED"
-          deployment_error_states: "ERROR"
+          vercel_project_id: prj_your_project_id
+          vercel_team_id: team_your_team_id # only for team projects
 
-      - name: Run E2E tests against ready Vercel preview
-        run: |
-          # Now you can be confident the Vercel preview is fully deployed and ready
-          echo "Vercel Preview URL: ${{ steps.vercel_deployment.outputs.preview_url }}"
-          echo "Vercel Branch Alias: ${{ steps.vercel_deployment.outputs.branch_alias }}"
-
-          # Run your E2E tests, Playwright tests, or Cypress tests here
-          npm run test:e2e -- --baseUrl=${{ steps.vercel_deployment.outputs.preview_url }}
+      - run: npx playwright test
+        env:
+          BASE_URL: ${{ steps.vercel.outputs.url }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
 ```
 
-### Example 2: Multi-Project / Monorepo Production Testing Workflow
+The job runs on the pull request itself, so it shows up as a normal check that you can make required.
 
-This example demonstrates how to use the action in a workflow that tests multiple applications in Vercel in a monorepo after deploying to production.
+## What it does
+
+- It matches the commit. Right after a push, the previous preview is still online and `READY`, and testing that one gives you a green check for old code.
+- It waits for the deployment to appear, so the workflow can start before Vercel does.
+- It stops as soon as a build fails, is cancelled or is blocked, and prints Vercel's reason.
+- It retries failed Vercel API requests, and gives up at `max_timeout`.
+
+## Protected previews
+
+If your previews use [Deployment Protection](https://vercel.com/docs/deployment-protection), your tests see a login page unless they send a bypass header. Turn on Protection Bypass for Automation in the Vercel project settings, save the secret as `VERCEL_AUTOMATION_BYPASS_SECRET` in GitHub, and add this to your Playwright config:
+
+```ts
+import { defineConfig } from "@playwright/test";
+
+const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
+
+export default defineConfig({
+  use: {
+    baseURL: process.env.BASE_URL,
+    extraHTTPHeaders: bypass
+      ? {
+          "x-vercel-protection-bypass": bypass,
+          "x-vercel-set-bypass-cookie": "true",
+        }
+      : {},
+  },
+});
+```
+
+Playwright sends these headers with every request the page makes, including requests to other domains. Vercel's docs cover [other ways to pass the secret](https://vercel.com/docs/deployment-protection/automated-agent-access).
+
+## Several projects in one repository
+
+Each step waits for one Vercel project, so use a matrix:
 
 ```yaml
-name: Production Release Tests
-description: Automated end-to-end and accessibility testing workflow for multiple applications after production deployments
+strategy:
+  matrix:
+    include:
+      - app: web
+        project: prj_web
+      - app: docs
+        project: prj_docs
+steps:
+  - uses: RoyBkker/github-action-vercel-preview-url-poller@v2
+    id: vercel
+    with:
+      vercel_token: ${{ secrets.VERCEL_TOKEN }}
+      vercel_project_id: ${{ matrix.project }}
+      deployment_ready_states: READY,CANCELED
 
-on:
-  push:
-    branches:
-      - "main"
-    paths:
-      - "apps/**"
-
-jobs:
-  # Get URLs for the first application
-  get-app1-production-url:
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    outputs:
-      url: ${{ steps.production_url.outputs.preview_url }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Get app1 production URL
-        id: production_url
-        uses: RoyBkker/github-action-vercel-preview-url-poller@v1
-        with:
-          vercel_token: ${{ secrets.VERCEL_TOKEN }}
-          vercel_project_id: ${{ secrets.VERCEL_PROJECT_ID_APP1 }} # Only need for a different project id
-          vercel_team_id: ${{ secrets.VERCEL_TEAM_ID }}
-          max_timeout: 600 # 10 minutes max timeout for production builds
-      - name: Display production URL
-        run: echo "app1 production URL - https://${{ steps.production_url.outputs.preview_url }}"
-        shell: bash
-
-  # Get URLs for the second application
-  get-app2-production-url:
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    outputs:
-      url: ${{ steps.production_url.outputs.preview_url }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Get app2 production URL
-        id: production_url
-        uses: RoyBkker/github-action-vercel-preview-url-poller@v1
-        with:
-          vercel_token: ${{ secrets.VERCEL_TOKEN }}
-          vercel_project_id: ${{ secrets.VERCEL_PROJECT_ID_APP2 }} # Only need for a different project id
-          vercel_team_id: ${{ secrets.VERCEL_TEAM_ID }}
-          max_timeout: 600 # 10 minutes max timeout for production builds
-      - name: Display production URL
-        run: echo "app2 production URL - https://${{ steps.production_url.outputs.preview_url }}"
-        shell: bash
-
-  # Run E2E tests for the first application
-  e2e-tests-app1:
-    timeout-minutes: 30
-    needs: [get-app1-production-url]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "18"
-
-      - name: Install dependencies
-        working-directory: apps/app1
-        run: npm install
-
-      - name: Install Playwright dependencies
-        working-directory: apps/app1
-        run: npx playwright install --with-deps chromium
-
-      - name: Run E2E tests
-        working-directory: apps/app1
-        run: npx playwright test tests/e2e
-        env:
-          PLAYWRIGHT_TEST_BASE_URL: https://${{ needs.get-app1-production-url.outputs.url }}
-
-      - name: Upload test results
-        uses: actions/upload-artifact@v3
-        with:
-          name: playwright-report-app1
-          path: apps/app1/playwright-report/
-        if: always()
-
-  # Run E2E tests for the second application
-  e2e-tests-app2:
-    timeout-minutes: 30
-    needs: [get-app2-production-url]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "18"
-
-      - name: Install dependencies
-        working-directory: apps/app2
-        run: npm install
-
-      - name: Install Playwright dependencies
-        working-directory: apps/app2
-        run: npx playwright install --with-deps chromium
-
-      - name: Run E2E tests
-        working-directory: apps/app2
-        run: npx playwright test tests/e2e
-        env:
-          PLAYWRIGHT_TEST_BASE_URL: https://${{ needs.get-app2-production-url.outputs.url }}
-
-      - name: Upload test results
-        uses: actions/upload-artifact@v3
-        with:
-          name: playwright-report-app2
-          path: apps/app2/playwright-report/
-        if: always()
+  - if: steps.vercel.outputs.deployment_state == 'READY'
+    run: npm run test:e2e --workspace ${{ matrix.app }}
+    env:
+      BASE_URL: ${{ steps.vercel.outputs.url }}
 ```
 
-## 🔧 Advanced Features
+Vercel marks a build it skips as `CANCELED`. Adding that to the ready states lets the job pass, and the `if` keeps the tests from running without a build. A build that someone cancels by hand passes the same way.
 
-- **Active Status Polling**: Continuously monitors Vercel deployment progress, rather than just retrieving the URL once
-- **Custom Deployment States**: Customize which Vercel deployment states are considered "ready" or "error" states
-- **Team Project Support**: Works with team-based Vercel projects through the optional `vercel_team_id` parameter
-- **Comprehensive Error Handling**: Clear error messages when Vercel deployments fail or timeout
-- **Pull Request Detection**: Automatically detects the correct branch for pull request deployments
-- **GitHub Integration**: Uses GitHub context to determine the correct branch for deployment search
-- **Production Deployment Testing**: Works for both preview deployments and production deployments
+## Which commit it uses
 
-## ⚙️ Input Parameters
+| Workflow trigger | Deployment |
+| --- | --- |
+| `pull_request`, `pull_request_review` | Head commit of the pull request, or the merge commit if your workflow deployed that |
+| `pull_request_target` | Head commit of the pull request |
+| `workflow_run` | Commit of the run that triggered it |
+| `push` and everything else | `GITHUB_SHA` on the current branch or tag |
+| `issue_comment` on a pull request | None. GitHub does not say which commit to use, so set `SEARCH_BRANCH_NAME` |
 
-| Name                      | Description                                                  | Required | Default |
-| ------------------------- | ------------------------------------------------------------ | -------- | ------- |
-| `vercel_token`            | Vercel API authentication token                              | Yes      | -       |
-| `vercel_team_id`          | Vercel team ID for team projects                             | No       | -       |
-| `vercel_project_id`       | Vercel project ID to check deployments                       | Yes      | -       |
-| `match_preview_url`       | Exact string to match the preview URL                        | No       | -       |
-| `max_timeout`             | Maximum timeout in seconds for polling                       | No       | 300     |
-| `polling_interval`        | Interval between status checks in seconds                    | No       | 5       |
-| `deployment_ready_states` | Vercel deployment states considered ready (comma-separated)  | No       | 'READY' |
-| `deployment_error_states` | Vercel deployment states considered errors (comma-separated) | No       | 'ERROR' |
+Two settings replace this lookup:
 
-## 📤 Output Values
+- `match_preview_url` waits for one exact deployment. If your workflow runs `vercel deploy` itself, pass the URL that command prints.
+- The `SEARCH_BRANCH_NAME` environment variable takes the newest deployment on a branch, whatever its commit.
 
-| Name               | Description                                 |
-| ------------------ | ------------------------------------------- |
-| `preview_url`      | The URL of the Vercel preview deployment    |
-| `deployment_state` | Current state of the Vercel deployment      |
-| `branch_alias`     | Branch alias URL from Vercel (if available) |
+## Inputs
 
-## 🔐 Finding Your Vercel Configuration Values
+| Name | Description | Default |
+| --- | --- | --- |
+| `vercel_token` | Vercel API token. Required | |
+| `vercel_project_id` | Vercel project ID. Required | |
+| `vercel_team_id` | Vercel team ID, for team projects | |
+| `match_preview_url` | URL of the deployment to wait for. Skips the commit lookup | |
+| `max_timeout` | Maximum time in seconds to find the deployment and wait for it | `300` |
+| `polling_interval` | Seconds between checks | `5` |
+| `deployment_ready_states` | Comma-separated states that pass | `READY` |
+| `deployment_error_states` | Comma-separated states that fail at once | `ERROR,CANCELED,BLOCKED` |
 
-### Vercel Project ID
+You create a token under [Account Settings, Tokens](https://vercel.com/account/tokens). The project ID is in the project's General settings, and the team ID is in the team's.
 
-1. Go to your Vercel dashboard
-2. Select your project
-3. Go to Project Settings
-4. The Project ID is listed under the "General" section
+## Outputs
 
-### Vercel Team ID
+| Name | Description |
+| --- | --- |
+| `url` | Deployment URL, including `https://` |
+| `preview_url` | The same URL without `https://` |
+| `deployment_state` | Last state Vercel reported, such as `READY` |
+| `branch_alias` | Branch URL without `https://`, if Vercel created one |
 
-1. If using a team project, check the URL when viewing your team
-2. The format is typically: `https://vercel.com/teams/[team-slug]/[team-id]`
+## Limits
 
-### Vercel Token
+GitHub does not share Actions secrets with `pull_request` workflows from forks or Dependabot, so the action has no Vercel token there and fails. For Dependabot you can add the token as a Dependabot secret.
 
-1. Go to your Vercel account settings
-2. Navigate to Tokens
-3. Create a new token with appropriate permissions
+You may not need this action at all. Vercel can start a workflow itself through [`repository_dispatch`](https://vercel.com/docs/git/vercel-for-github#repository-dispatch-events), which costs no waiting minutes. Those runs use the workflow file on your default branch, and you report the result back to the pull request yourself.
 
-## 🔄 Common CI/CD Integration Scenarios
+## Moving from wait-for-vercel-preview
 
-- **Next.js E2E Testing**: Ensure your Next.js app is fully deployed before running Playwright or Cypress tests
-- **React App Validation**: Test your React application on a live preview before merging
-- **Documentation Site Deployment**: Verify your documentation site deploys correctly before proceeding
-- **Visual Regression Testing**: Run visual comparison tests against a fully deployed preview
-- **Multi-App Testing**: Test multiple applications within the same workflow after production deployments
-- **Accessibility Compliance**: Run accessibility tests against production deployments
-- **Continuous Monitoring**: Implement post-deployment testing for production releases
+| `patrickedqvist/wait-for-vercel-preview` | This action |
+| --- | --- |
+| `token: ${{ secrets.GITHUB_TOKEN }}` | `vercel_token` and `vercel_project_id` |
+| `max_timeout`, default 60 | `max_timeout`, default 300 |
+| `check_interval` | `polling_interval` |
+| `outputs.url` | `outputs.url` |
 
-## 📄 License
+This action asks Vercel for the deployment state, so it needs a Vercel token and cannot run on pull requests from forks. In return you choose the project, which matters when one pull request creates several previews. It does not request the page itself, so `path`, `vercel_password` and `vercel_protection_bypass_header` have no equivalent. Send the bypass header from your tests, as shown under [Protected previews](#protected-previews).
 
-MIT
+## Upgrading from v1
 
-## 👨‍💻 Author
+- v1 took the newest deployment on the branch, which could be the previous commit. v2 waits for the exact commit. Set `SEARCH_BRANCH_NAME` if you want the old behaviour.
+- Cancelled and blocked builds now fail at once, including builds Vercel skips. The v1 README suggested `deployment_ready_states: "READY,CANCELED"`. Remove `CANCELED` unless you check `deployment_state` afterwards.
+- `match_preview_url` no longer falls back to another deployment.
+- `preview_url` is unchanged. The new `url` output includes `https://`.
 
-Roy Bakker
+## License
+
+MIT, by Roy Bakker.

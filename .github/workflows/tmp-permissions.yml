@@ -1,0 +1,24 @@
+name: Temporary permissions check
+on:
+  push:
+    branches: [feat/no-vercel-token]
+jobs:
+  documented:
+    runs-on: ubuntu-latest
+    permissions: { contents: read, deployments: read, statuses: read }
+    steps: &steps
+      - uses: actions/checkout@v7
+      - uses: ./
+        continue-on-error: true
+        with: { max_timeout: 3, polling_interval: 1 }
+  contents_only:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps: *steps
+  no_statuses:
+    runs-on: ubuntu-latest
+    permissions: { contents: read, deployments: read }
+    steps: *steps
+  repository_default:
+    runs-on: ubuntu-latest
+    steps: *steps

@@ -1,6 +1,6 @@
 {
   "name": "github-action-vercel-preview-url-poller",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "GitHub Action to retrieve Vercel preview URL and poll for status",
   "main": "dist/index.js",
   "engines": {

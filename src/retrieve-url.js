@@ -28,7 +28,7 @@ function resolveTarget({ env, event, matchPreviewUrl }) {
     const { sha, ref: branch } = event.pull_request.head;
     // On pull_request_target GITHUB_SHA is the base branch instead.
     const mergeSha = ref.startsWith("refs/pull/") ? env.GITHUB_SHA : undefined;
-    return { sha, mergeSha, branch, acceptOtherPreviews: true };
+    return { sha, mergeSha, branch, pullRequest: true };
   }
   // GITHUB_SHA is the default branch here, not the commit under test.
   if (event.workflow_run) {
@@ -68,11 +68,11 @@ function newest(deployments) {
   return deployments.sort((a, b) => b.createdAt - a.createdAt)[0];
 }
 
-function pickDeployment(deployments, { branch, acceptOtherPreviews }) {
+function pickDeployment(deployments, { branch, pullRequest }) {
   if (!branch) return newest(deployments);
 
   const own = newest(deployments.filter((d) => isOnBranch(d, branch)));
-  if (own || !acceptOtherPreviews) return own;
+  if (own || !pullRequest) return own;
 
   // Vercel can reuse another branch's deployment of the same commit.
   return newest(
@@ -159,4 +159,9 @@ async function findDeployment({ token, teamId, projectId, target, timeoutMs }) {
   };
 }
 
-module.exports = { resolveTarget, describeTarget, findDeployment };
+module.exports = {
+  resolveTarget,
+  describeTarget,
+  findDeployment,
+  transientError,
+};

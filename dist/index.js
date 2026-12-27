@@ -35788,6 +35788,204 @@ module.exports = {
 
 /***/ }),
 
+/***/ 9987:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+const axios = __nccwpck_require__(2314);
+const { transientError } = __nccwpck_require__(6100);
+
+const UNEXPECTED = "GitHub API sent an unexpected response";
+const PERMISSIONS =
+  "Add `permissions:` to the job with `contents: read`, `deployments: read` and `statuses: read`";
+
+const QUERY = `query($owner: String!, $name: String!, $rev: String!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name }
+    object(expression: $rev) {
+      ... on Commit {
+        status { contexts { context state description creator { login } } }
+        deployments(first: 100, orderBy: { field: CREATED_AT, direction: DESC }) {
+          nodes { environment creator { login } latestStatus { state environmentUrl description } }
+        }
+      }
+    }
+  }
+}`;
+
+const DEPLOYMENT_STATES = {
+  SUCCESS: "READY",
+  FAILURE: "ERROR",
+  ERROR: "ERROR",
+  INACTIVE: "CANCELED",
+};
+
+const fromVercel = ({ creator }) => creator?.login === "vercel";
+
+// "Vercel – web" and "Preview – web" belong to the project "web".
+const projectOf = (label) => label.split(" – ")[1];
+const isProduction = ({ environment }) =>
+  environment.split(" – ")[0] === "Production";
+
+/** Errors worth retrying have `transient` set. */
+async function queryGitHub(token, variables, signal) {
+  let body;
+  try {
+    ({ data: body } = await axios.post(
+      process.env.GITHUB_GRAPHQL_URL,
+      { query: QUERY, variables },
+      { headers: { Authorization: `Bearer ${token}` }, signal },
+    ));
+  } catch (error) {
+    const status = error.response?.status;
+    const message = error.response?.data?.message || error.message;
+    const rateLimited =
+      status === 429 || (status === 403 && /rate limit/i.test(message));
+    if (status >= 400 && status < 500 && !rateLimited) {
+      const advice = status === 403 ? PERMISSIONS : "Check github_token";
+      throw new Error(
+        `GitHub API returned HTTP ${status}: ${message}. ${advice}.`,
+      );
+    }
+    const reason = axios.isCancel(error) ? "no answer in time" : message;
+    throw transientError(`GitHub API request failed: ${reason}`);
+  }
+
+  if (body?.errors) {
+    const denied = body.errors.find(({ type }) =>
+      ["FORBIDDEN", "NOT_FOUND"].includes(type),
+    );
+    if (denied) {
+      throw new Error(`GitHub API: ${denied.message}. ${PERMISSIONS}.`);
+    }
+    throw transientError(`GitHub API: ${body.errors[0].message}`);
+  }
+  const repository = body?.data?.repository;
+  // Without the default branch, a push to it could pass on a preview.
+  if (!repository?.defaultBranchRef) throw transientError(UNEXPECTED);
+  return repository;
+}
+
+const isFailure = (status) => ["FAILURE", "ERROR"].includes(status?.state);
+
+/** What the commit status alone says, or null when it has no final answer. */
+function fromStatus(status) {
+  const reason = status?.description;
+  if (isFailure(status)) return { state: "ERROR", reason };
+  if (status?.state === "SUCCESS" && /cancell?ed|skipped/i.test(reason)) {
+    return { state: "CANCELED", reason };
+  }
+  return null;
+}
+
+const waiting = (reason) => ({ state: "BUILDING", reason });
+const NO_URL =
+  "Vercel finished but has not reported a URL to GitHub. Setting vercel_token works in that case";
+
+/**
+ * One commit can have a preview and a production deployment, and GitHub does
+ * not say which branch either belongs to. A tag fits both.
+ */
+function wantedKind({ pullRequest, branch }, defaultBranch) {
+  if (!pullRequest && !branch) return { fits: () => true };
+  if (!pullRequest && branch === defaultBranch) {
+    return { kind: "production", fits: isProduction };
+  }
+  return { kind: "a preview", fits: (d) => !isProduction(d) };
+}
+
+/**
+ * Same contract as findDeployment in retrieve-url.js, answered from the commit
+ * statuses and deployments that Vercel writes to GitHub. Every project name
+ * Vercel reports is added to `seenProjects`.
+ */
+async function findDeployment({
+  token,
+  target,
+  projectName,
+  seenProjects,
+  timeoutMs,
+}) {
+  const [owner, name] = process.env.GITHUB_REPOSITORY.split("/");
+  const rev = target.sha || `refs/heads/${target.branch}`;
+  const { object: commit, defaultBranchRef } = await queryGitHub(
+    token,
+    { owner, name, rev },
+    AbortSignal.timeout(Math.ceil(timeoutMs)),
+  );
+  if (!commit) return null;
+
+  const statuses = (commit.status?.contexts ?? []).filter(
+    (status) => fromVercel(status) && /^Vercel($| – )/.test(status.context),
+  );
+  const deployments = commit.deployments.nodes.filter(fromVercel);
+
+  const projects = [
+    ...statuses.map((status) => projectOf(status.context)),
+    ...deployments.map((d) => projectOf(d.environment)),
+  ].filter(Boolean);
+  projects.forEach((project) => seenProjects.add(project));
+  if (projects.length && !projectName) {
+    throw new Error(
+      `Vercel reports this repository by project name. Set vercel_project_name to the project to wait for. Reported so far: ${[...seenProjects].join(", ")}`,
+    );
+  }
+  if (projectName && !projects.length && statuses.length + deployments.length) {
+    throw new Error(
+      `Vercel reports one project here and does not name it, so it may not be ${projectName}. Remove vercel_project_name to use it`,
+    );
+  }
+  const isChosen = (label) => (projectOf(label) ?? "") === projectName;
+
+  const status = statuses.find((s) => isChosen(s.context));
+  // A redeploy is running, so an earlier deployment of the commit is outdated.
+  if (status?.state === "PENDING") return { state: "BUILDING" };
+
+  const candidates = deployments.filter((d) => isChosen(d.environment));
+  const { kind, fits } = wantedKind(target, defaultBranchRef.name);
+  const deployment = candidates.find(fits);
+  if (!deployment) {
+    const final = fromStatus(status);
+    if (final) return final;
+    if (candidates.length) {
+      return waiting(
+        `This commit only has a ${candidates[0].environment} deployment so far, and this run waits for ${kind}. If your Vercel branch settings differ, set vercel_token`,
+      );
+    }
+    return status ? waiting(NO_URL) : null;
+  }
+
+  const { state, environmentUrl, description } = deployment.latestStatus ?? {};
+  // Vercel posts the status first, so this deployment is from an earlier build.
+  // A blocked build says nothing about a deployment that exists.
+  if (
+    state === "SUCCESS" &&
+    isFailure(status) &&
+    !/authorization/i.test(status.description)
+  ) {
+    return fromStatus(status);
+  }
+  const url = environmentUrl ? new URL(environmentUrl).host : undefined;
+  if (state === "SUCCESS" && !url) return waiting(NO_URL);
+  return {
+    url,
+    state: DEPLOYMENT_STATES[state] ?? "BUILDING",
+    reason: description,
+  };
+}
+
+/** Why a lookup that GitHub did answer still found nothing. */
+function explainNothingFound(projectName, seenProjects) {
+  if (projectName && seenProjects.size) {
+    return `Nothing for vercel_project_name ${projectName}. Vercel reported these projects: ${[...seenProjects].join(", ")}`;
+  }
+  return "Vercel has not reported anything to GitHub for it. Check that the job has `deployments: read` and `statuses: read`. A project that is deployed another way needs vercel_token";
+}
+
+module.exports = { findDeployment, explainNothingFound };
+
+
+/***/ }),
+
 /***/ 6368:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
@@ -35797,13 +35995,17 @@ const MAX_REQUEST_MS = 10_000;
 const MIN_REQUEST_MS = 1_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const because = ({ reason }) => (reason ? `: ${reason}` : "");
 
 /**
  * Calls `find` until the deployment is ready, has failed, or time runs out.
  * Returns the last deployment seen, plus `failure` when it is not usable.
+ * `explainNothingFound` adds to the timeout message when `find` only ever
+ * answered that there is nothing.
  */
 async function waitForDeployment({
   find,
+  explainNothingFound,
   description,
   readyStates,
   errorStates,
@@ -35813,6 +36015,9 @@ async function waitForDeployment({
   const deadline = Date.now() + maxTimeout * 1000;
   let deployment = null;
   let lastError = null;
+  let answered = false;
+  const name = ({ url }) =>
+    url ? `Deployment ${url}` : `The deployment of ${description}`;
 
   for (;;) {
     const budget = Math.min(MAX_REQUEST_MS, deadline - Date.now());
@@ -35821,9 +36026,10 @@ async function waitForDeployment({
         (await find({ timeoutMs: Math.max(MIN_REQUEST_MS, budget) })) ??
         deployment;
       lastError = null;
+      answered = true;
       core.info(
         deployment
-          ? `${deployment.url} is ${deployment.state}`
+          ? `${deployment.url ?? name(deployment)} is ${deployment.state}`
           : `No deployment for ${description} yet`,
       );
     } catch (error) {
@@ -35834,21 +36040,26 @@ async function waitForDeployment({
 
     if (readyStates.includes(deployment?.state)) return { deployment };
     if (errorStates.includes(deployment?.state)) {
-      const reason = deployment.reason ? `: ${deployment.reason}` : "";
       return {
         deployment,
-        failure: `Deployment ${deployment.url} is ${deployment.state}${reason}`,
+        failure: `${name(deployment)} is ${deployment.state}${because(deployment)}`,
       };
     }
 
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
       const status = deployment
-        ? `Deployment ${deployment.url} is still ${deployment.state}`
+        ? `${name(deployment)} is still ${deployment.state}${because(deployment)}`
         : `No deployment found for ${description}`;
+      const hint = !deployment && answered && explainNothingFound?.();
       return {
         deployment,
-        failure: [`Timed out after ${maxTimeout} seconds`, status, lastError]
+        failure: [
+          `Timed out after ${maxTimeout} seconds`,
+          status,
+          hint,
+          lastError,
+        ]
           .filter(Boolean)
           .join(". "),
       };
@@ -35895,7 +36106,7 @@ function resolveTarget({ env, event, matchPreviewUrl }) {
     const { sha, ref: branch } = event.pull_request.head;
     // On pull_request_target GITHUB_SHA is the base branch instead.
     const mergeSha = ref.startsWith("refs/pull/") ? env.GITHUB_SHA : undefined;
-    return { sha, mergeSha, branch, acceptOtherPreviews: true };
+    return { sha, mergeSha, branch, pullRequest: true };
   }
   // GITHUB_SHA is the default branch here, not the commit under test.
   if (event.workflow_run) {
@@ -35935,11 +36146,11 @@ function newest(deployments) {
   return deployments.sort((a, b) => b.createdAt - a.createdAt)[0];
 }
 
-function pickDeployment(deployments, { branch, acceptOtherPreviews }) {
+function pickDeployment(deployments, { branch, pullRequest }) {
   if (!branch) return newest(deployments);
 
   const own = newest(deployments.filter((d) => isOnBranch(d, branch)));
-  if (own || !acceptOtherPreviews) return own;
+  if (own || !pullRequest) return own;
 
   // Vercel can reuse another branch's deployment of the same commit.
   return newest(
@@ -36026,7 +36237,12 @@ async function findDeployment({ token, teamId, projectId, target, timeoutMs }) {
   };
 }
 
-module.exports = { resolveTarget, describeTarget, findDeployment };
+module.exports = {
+  resolveTarget,
+  describeTarget,
+  findDeployment,
+  transientError,
+};
 
 
 /***/ }),
@@ -41753,7 +41969,12 @@ const {
   describeTarget,
   findDeployment,
 } = __nccwpck_require__(6100);
+const github = __nccwpck_require__(9987);
 const { waitForDeployment } = __nccwpck_require__(6368);
+
+// The default in action.yml. GitHub passes a missing secret as "", so without
+// this default it would look the same as an input that was never set.
+const NO_TOKEN = "none";
 
 function getPositiveNumber(name) {
   const value = Number(core.getInput(name));
@@ -41774,23 +41995,83 @@ function readEvent() {
   return path ? JSON.parse(fs.readFileSync(path, "utf8")) : {};
 }
 
+// Wider than target.pullRequest, which SEARCH_BRANCH_NAME and workflow_run drop.
+function isForPullRequest(event) {
+  return Boolean(
+    event.pull_request ||
+      event.issue?.pull_request ||
+      event.workflow_run?.event?.startsWith("pull_request"),
+  );
+}
+
+function vercelLookup(token, target) {
+  const projectId = core.getInput("vercel_project_id", { required: true });
+  const teamId = core.getInput("vercel_team_id");
+  return {
+    source: "the Vercel API",
+    find: ({ timeoutMs }) =>
+      findDeployment({ token, teamId, projectId, target, timeoutMs }),
+  };
+}
+
+function githubLookup(target, event) {
+  if (target.host) throw new Error("match_preview_url needs vercel_token");
+  if (core.getInput("vercel_project_id")) {
+    throw new Error(
+      "vercel_project_id needs vercel_token. To read what Vercel reports to GitHub instead, remove vercel_project_id",
+    );
+  }
+  if (event.deployment_status) {
+    throw new Error(
+      "This run already has its URL in github.event.deployment_status.environment_url. Use that instead of this action",
+    );
+  }
+  const token = core.getInput("github_token", { required: true });
+  const projectName = core.getInput("vercel_project_name");
+  const seenProjects = new Set();
+  const pullRequest = isForPullRequest(event);
+  return {
+    source: "what Vercel reports to GitHub",
+    find: ({ timeoutMs }) =>
+      github.findDeployment({
+        token,
+        target: { ...target, pullRequest },
+        projectName,
+        seenProjects,
+        timeoutMs,
+      }),
+    explainNothingFound: () =>
+      github.explainNothingFound(projectName, seenProjects),
+  };
+}
+
 async function run() {
   try {
-    const token = core.getInput("vercel_token", { required: true });
-    const projectId = core.getInput("vercel_project_id", { required: true });
-    const teamId = core.getInput("vercel_team_id");
-
+    const event = readEvent();
     const target = resolveTarget({
       env: process.env,
-      event: readEvent(),
+      event,
       matchPreviewUrl: core.getInput("match_preview_url"),
     });
+    const vercelToken = core.getInput("vercel_token");
+    if (!vercelToken) {
+      throw new Error(
+        "vercel_token is empty. GitHub does not pass secrets to pull requests from forks or Dependabot. " +
+          "To read what Vercel reports to GitHub instead, remove vercel_token and vercel_project_id",
+      );
+    }
+    const { source, find, explainNothingFound } =
+      vercelToken === NO_TOKEN
+        ? githubLookup(target, event)
+        : vercelLookup(vercelToken, target);
     const description = describeTarget(target);
-    core.info(`Waiting for the Vercel deployment of ${description}`);
+    core.info(
+      `Waiting for the Vercel deployment of ${description}, using ${source}`,
+    );
 
     const { deployment, failure } = await waitForDeployment({
-      find: ({ timeoutMs }) =>
-        findDeployment({ token, teamId, projectId, target, timeoutMs }),
+      find,
+      explainNothingFound,
       description,
       readyStates: getStates("deployment_ready_states"),
       errorStates: getStates("deployment_error_states"),

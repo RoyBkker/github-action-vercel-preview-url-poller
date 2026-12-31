@@ -35803,11 +35803,23 @@ const QUERY = `query($owner: String!, $name: String!, $rev: String!) {
     defaultBranchRef { name }
     object(expression: $rev) {
       ... on Commit {
-        status { contexts { context state description creator { login } } }
+        status { contexts { context state description targetUrl createdAt creator { login } } }
         deployments(first: 100, orderBy: { field: CREATED_AT, direction: DESC }) {
           nodes { environment creator { login } latestStatus { state environmentUrl description } }
         }
       }
+    }
+  }
+}`;
+
+// Vercel's comment is among the first, because it is posted when a build starts.
+const COMMENT_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name }
+    pullRequest(number: $number) {
+      headRefName
+      isCrossRepository
+      comments(first: 30) { nodes { author { login } body } }
     }
   }
 }`;
@@ -35827,12 +35839,12 @@ const isProduction = ({ environment }) =>
   environment.split(" – ")[0] === "Production";
 
 /** Errors worth retrying have `transient` set. */
-async function queryGitHub(token, variables, signal) {
+async function queryGitHub(token, query, variables, signal) {
   let body;
   try {
     ({ data: body } = await axios.post(
       process.env.GITHUB_GRAPHQL_URL,
-      { query: QUERY, variables },
+      { query, variables },
       { headers: { Authorization: `Bearer ${token}` }, signal },
     ));
   } catch (error) {
@@ -35878,8 +35890,66 @@ function fromStatus(status) {
 }
 
 const waiting = (reason) => ({ state: "BUILDING", reason });
-const NO_URL =
-  "Vercel finished but has not reported a URL to GitHub. Setting vercel_token works in that case";
+const NO_URL_YET = "Vercel finished but has not posted a URL to GitHub yet";
+const NOT_POSTED =
+  "Vercel finished but did not post the URL to GitHub, which is off for new Vercel projects. " +
+  "Turn on deployment_status Events under Git in the Vercel project settings, or set vercel_token. " +
+  "On pull requests, adding `pull-requests: read` to the job's permissions is usually enough";
+
+// Vercel posts the deployment within a second or three of the commit status.
+const DEPLOYMENT_DELAY_MS = 10_000;
+
+/** Vercel's comment carries its data as base64 JSON: "[vc]: #signature:data". */
+function projectsIn({ body }) {
+  const data = /\[vc\]: #[^:\s]*:(\S+)/.exec(body)?.[1];
+  try {
+    return JSON.parse(Buffer.from(data, "base64").toString()).projects ?? [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether the host is Vercel's `<project>-git-<branch>-<team>` address. The
+ * comment has the live domain instead when the build is a production one.
+ */
+function isBranchHost(host, inspectorUrl) {
+  const label = host?.split(".")[0] ?? "";
+  const team = new URL(inspectorUrl).pathname.split("/")[1];
+  return label.includes("-git-") && label.endsWith(`-${team}`);
+}
+
+/**
+ * Reads the URL from Vercel's comment on the pull request. The comment covers
+ * the latest build of the branch, so it only counts when it links to the same
+ * build as the commit status.
+ */
+async function findInComment({ token, owner, name, number, status, signal }) {
+  let repository;
+  try {
+    repository = await queryGitHub(
+      token,
+      COMMENT_QUERY,
+      { owner, name, number },
+      signal,
+    );
+  } catch (error) {
+    throw error.transient ? error : new Error(NOT_POSTED);
+  }
+  const { headRefName, isCrossRepository, comments } = repository.pullRequest;
+  const project = comments.nodes
+    .filter(({ author }) => author?.login === "vercel")
+    .flatMap(projectsIn)
+    .find(({ inspectorUrl }) => inspectorUrl === status.targetUrl);
+  if (!project) return waiting(NOT_POSTED);
+
+  const mayBeProduction =
+    headRefName === repository.defaultBranchRef.name && !isCrossRepository;
+  if (mayBeProduction || !isBranchHost(project.previewUrl, status.targetUrl)) {
+    throw new Error(NOT_POSTED);
+  }
+  return { url: project.previewUrl, state: "READY" };
+}
 
 /**
  * One commit can have a preview and a production deployment, and GitHub does
@@ -35907,10 +35977,12 @@ async function findDeployment({
 }) {
   const [owner, name] = process.env.GITHUB_REPOSITORY.split("/");
   const rev = target.sha || `refs/heads/${target.branch}`;
+  const signal = AbortSignal.timeout(Math.ceil(timeoutMs));
   const { object: commit, defaultBranchRef } = await queryGitHub(
     token,
+    QUERY,
     { owner, name, rev },
-    AbortSignal.timeout(Math.ceil(timeoutMs)),
+    signal,
   );
   if (!commit) return null;
 
@@ -35951,7 +36023,13 @@ async function findDeployment({
         `This commit only has a ${candidates[0].environment} deployment so far, and this run waits for ${kind}. If your Vercel branch settings differ, set vercel_token`,
       );
     }
-    return status ? waiting(NO_URL) : null;
+    if (!status) return null;
+    if (Date.now() - Date.parse(status.createdAt) < DEPLOYMENT_DELAY_MS) {
+      return waiting(NO_URL_YET);
+    }
+    const number = target.pullRequestNumber;
+    if (!number || kind === "production") throw new Error(NOT_POSTED);
+    return findInComment({ token, owner, name, number, status, signal });
   }
 
   const { state, environmentUrl, description } = deployment.latestStatus ?? {};
@@ -35965,7 +36043,7 @@ async function findDeployment({
     return fromStatus(status);
   }
   const url = environmentUrl ? new URL(environmentUrl).host : undefined;
-  if (state === "SUCCESS" && !url) return waiting(NO_URL);
+  if (state === "SUCCESS" && !url) return waiting(NO_URL_YET);
   return {
     url,
     state: DEPLOYMENT_STATES[state] ?? "BUILDING",
@@ -42004,6 +42082,11 @@ function isForPullRequest(event) {
   );
 }
 
+// Missing for workflow_run after a pull request from a fork.
+function getPullRequestNumber({ pull_request, issue, workflow_run }) {
+  return (pull_request ?? issue ?? workflow_run?.pull_requests?.[0])?.number;
+}
+
 function vercelLookup(token, target) {
   const projectId = core.getInput("vercel_project_id", { required: true });
   const teamId = core.getInput("vercel_team_id");
@@ -42030,12 +42113,13 @@ function githubLookup(target, event) {
   const projectName = core.getInput("vercel_project_name");
   const seenProjects = new Set();
   const pullRequest = isForPullRequest(event);
+  const pullRequestNumber = getPullRequestNumber(event);
   return {
     source: "what Vercel reports to GitHub",
     find: ({ timeoutMs }) =>
       github.findDeployment({
         token,
-        target: { ...target, pullRequest },
+        target: { ...target, pullRequest, pullRequestNumber },
         projectName,
         seenProjects,
         timeoutMs,

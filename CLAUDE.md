@@ -12,7 +12,7 @@ This is a GitHub Action that waits for the Vercel deployment of the commit under
 
 1. **Entry point** (`src/index.js`): reads and validates inputs, runs the wait, sets outputs, and fails the step when `waitForDeployment` returns a `failure`.
 2. **Choosing the deployment** (`src/retrieve-url.js`): `resolveTarget` turns the workflow event into a target, and `findDeployment` asks Vercel's API for the newest deployment that matches it, or `null`.
-3. **Lookup without a Vercel token** (`src/github.js`): does the same through GitHub, with one GraphQL request per poll.
+3. **Lookup without a Vercel token** (`src/github.js`): does the same through GitHub, with one GraphQL request per poll, or two when it has to read Vercel's comment.
 4. **Waiting** (`src/poll-status.js`): one loop calls the lookup until the state is ready, has failed, or `max_timeout` is reached. Errors with `transient` set are retried.
 
 ## Choosing the Deployment
@@ -37,7 +37,12 @@ Vercel posts two things, and `src/github.js` needs both:
 
 A commit can have a preview and a production deployment, for example after a merge queue or a fast-forward, and neither names its branch. So the default branch waits for production and everything else for a preview, even when the other kind is ready. The status is shared by both and is posted about a second before the deployment, so a deployment can be older than the status next to it.
 
-Some repositories have only one of the two. Never report ready without a URL, and never guess between projects: they can report minutes apart, so the first one seen may be the wrong site.
+Vercel projects created since about November 2026 post no deployments (`gitProviderOptions.createDeployments` is `disabled`), so a finished status without a deployment after 10 seconds means there will not be one. On pull requests the URL then comes from Vercel's comment, which has base64 JSON in its first line:
+
+- `inspectorUrl` must equal the `targetUrl` of the commit status. That ties the comment to this commit.
+- `previewUrl` is the branch URL for a preview, but the live domain for a production build. Only `<project>-git-<branch>-<team>` is accepted, and never from the default branch of the repository itself.
+
+Never report ready without a URL, and never guess between projects: they can report minutes apart, so the first one seen may be the wrong site.
 
 ## Development Commands
 

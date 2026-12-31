@@ -40,6 +40,11 @@ function isForPullRequest(event) {
   );
 }
 
+// Missing for workflow_run after a pull request from a fork.
+function getPullRequestNumber({ pull_request, issue, workflow_run }) {
+  return (pull_request ?? issue ?? workflow_run?.pull_requests?.[0])?.number;
+}
+
 function vercelLookup(token, target) {
   const projectId = core.getInput("vercel_project_id", { required: true });
   const teamId = core.getInput("vercel_team_id");
@@ -66,12 +71,13 @@ function githubLookup(target, event) {
   const projectName = core.getInput("vercel_project_name");
   const seenProjects = new Set();
   const pullRequest = isForPullRequest(event);
+  const pullRequestNumber = getPullRequestNumber(event);
   return {
     source: "what Vercel reports to GitHub",
     find: ({ timeoutMs }) =>
       github.findDeployment({
         token,
-        target: { ...target, pullRequest },
+        target: { ...target, pullRequest, pullRequestNumber },
         projectName,
         seenProjects,
         timeoutMs,

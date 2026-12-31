@@ -24,17 +24,47 @@ function status(
     context = "Vercel",
     description = "Deployment has completed",
     login = "vercel",
+    id = "HeadBuild",
+    secondsAgo = 60,
   } = {},
 ) {
-  return { context, state, description, creator: { login } };
+  return {
+    context,
+    state,
+    description,
+    targetUrl: inspectorUrl(id),
+    createdAt: new Date(Date.now() - secondsAgo * 1000).toISOString(),
+    creator: { login },
+  };
 }
+
+const inspectorUrl = (id) => `https://vercel.com/octo/app/${id}`;
+
+function comment(projects, { login = "vercel" } = {}) {
+  const data = Buffer.from(JSON.stringify({ projects })).toString("base64");
+  return {
+    author: { login },
+    body: `[vc]: #c2lnbmF0dXJl+/=:${data}\nThe latest updates on your projects.`,
+  };
+}
+
+const built = (id, previewUrl) => ({ inspectorUrl: inspectorUrl(id), previewUrl });
+const branchUrl = "app-git-feature-octo.vercel.app";
+const pull = (comments, head) => ({
+  7: {
+    headRefName: "feature",
+    isCrossRepository: false,
+    ...head,
+    comments: { nodes: comments },
+  },
+});
 
 const preview = deployment("preview");
 const production = deployment("production", { environment: "Production" });
 const ready = { statuses: [status()], deployments: [preview] };
 
 const pullRequest = {
-  event: { pull_request: { head: { sha: "HEAD", ref: "feature" } } },
+  event: { pull_request: { number: 7, head: { sha: "HEAD", ref: "feature" } } },
   env: { GITHUB_SHA: "MERGE", GITHUB_REF: "refs/pull/7/merge" },
 };
 const onDefaultBranch = { GITHUB_SHA: "MAIN", GITHUB_REF: "refs/heads/main" };
@@ -324,11 +354,14 @@ describe("without a deployment", () => {
     expect(result.outputs).toEqual({ deployment_state: expected });
   });
 
-  test.concurrent("never counts a completed build without a URL as ready", async () => {
-    const result = await onPullRequest({ statuses: [status()] });
+  test.concurrent("gives a deployment ten seconds to follow the status", async () => {
+    const result = await onPullRequest(
+      { statuses: [status("SUCCESS", { secondsAgo: 5 })] },
+      { pulls: pull([comment([built("HeadBuild", branchUrl)])]) },
+    );
     expect(result.exitCode).toBe(1);
     expect(result.outputs).toEqual({ deployment_state: "BUILDING" });
-    expect(result.log).toMatch(/Timed out.*still BUILDING: Vercel finished.*vercel_token/);
+    expect(result.log).toMatch(/Timed out.*still BUILDING: Vercel finished/);
     expect(result.log).not.toContain("undefined");
   });
 
@@ -338,6 +371,180 @@ describe("without a deployment", () => {
     expect(result.log).toMatch(
       /Timed out.*No deployment found for commit HEAD.*not reported anything to GitHub.*vercel_token/,
     );
+  });
+});
+
+// The default for Vercel projects since about November 2026.
+describe("when Vercel posts no deployments to GitHub", () => {
+  const finished = { statuses: [status()] };
+  const advice = /deployment_status Events.*vercel_token.*pull-requests: read/;
+
+  function expectNoUrl(result, { atOnce }) {
+    expect(result.exitCode).toBe(1);
+    expect(result.outputs.url).toBeUndefined();
+    expect(result.log).toMatch(advice);
+    expect(result.log).not.toContain("undefined");
+    expect(/Timed out/.test(result.log)).toBe(!atOnce);
+  }
+
+  test.concurrent("reads the URL of this build from Vercel's comment", async () => {
+    const result = await onPullRequest(finished, {
+      pulls: pull([
+        { author: null, body: "deleted account" },
+        comment([], { login: "vercel" }),
+        { author: { login: "vercel" }, body: "[vc]: #x:bm90IGpzb24=" },
+        comment(undefined),
+        comment([
+          built("OtherProject", "docs-git-feature-octo.vercel.app"),
+          built("HeadBuild", branchUrl),
+        ]),
+      ]),
+    });
+    expect(result.log).not.toContain("undefined");
+    expect(result.exitCode).toBe(0);
+    expect(result.outputs).toEqual({
+      url: `https://${branchUrl}`,
+      preview_url: branchUrl,
+      deployment_state: "READY",
+    });
+    expect(result.requests).toBe(2);
+  });
+
+  test.concurrent("waits while the comment is still about the previous push", async () => {
+    const result = await onPullRequest(finished, {
+      pulls: (request) =>
+        pull([comment([built(request < 5 ? "Previous" : "HeadBuild", branchUrl)])]),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.requests).toBe(6);
+  });
+
+  test.concurrent("does not read the comment when there is a deployment", async () => {
+    const result = await onPullRequest(ready, {
+      pulls: pull([comment([built("HeadBuild", branchUrl)])]),
+    });
+    expectUrl(result, "preview");
+    expect(result.requests).toBe(1);
+  });
+
+  test.concurrent("finds the chosen project in the comment", async () => {
+    const result = await onPullRequest(
+      {
+        statuses: [
+          status("SUCCESS", { context: "Vercel – web", id: "Web" }),
+          status("SUCCESS", { context: "Vercel – docs", id: "Docs" }),
+        ],
+      },
+      {
+        inputs: { vercel_project_name: "docs" },
+        pulls: pull([
+          comment([
+            built("Web", "web-git-feature-octo.vercel.app"),
+            built("Docs", "docs-git-feature-octo.vercel.app"),
+          ]),
+        ]),
+      },
+    );
+    expect(result.outputs.preview_url).toBe("docs-git-feature-octo.vercel.app");
+  });
+
+  test.concurrent("accepts a fork whose branch has the name of the default branch", async () => {
+    const result = await onPullRequest(finished, {
+      pulls: pull([comment([built("HeadBuild", branchUrl)])], {
+        headRefName: "main",
+        isCrossRepository: true,
+      }),
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
+  test.concurrent.each([
+    ["a live domain", pull([comment([built("HeadBuild", "www.example.com")])])],
+    ["a live vercel.app address", pull([comment([built("HeadBuild", "app-octo.vercel.app")])])],
+    ["a live domain with -git- in it", pull([comment([built("HeadBuild", "my-git-tool.vercel.app")])])],
+    ["no URL", pull([comment([built("HeadBuild", undefined)])])],
+    [
+      "the default branch",
+      pull([comment([built("HeadBuild", "app-git-main-octo.vercel.app")])], { headRefName: "main" }),
+    ],
+  ])("never uses a comment with %s", async (_, pulls) => {
+    expectNoUrl(await onPullRequest(finished, { pulls }), { atOnce: true });
+  });
+
+  test.concurrent.each([
+    ["somebody else", pull([comment([built("HeadBuild", branchUrl)], { login: "somebody" })])],
+    ["nobody", pull([])],
+  ])("keeps waiting on a comment from %s", async (_, pulls) => {
+    expectNoUrl(await onPullRequest(finished, { pulls }), { atOnce: false });
+  });
+
+  test.concurrent("says what to do when it may not read comments", async () => {
+    const result = await onPullRequest(finished, { pulls: { 7: { error: "FORBIDDEN" } } });
+    expectNoUrl(result, { atOnce: true });
+  });
+
+  test.concurrent("tries again when reading the comment fails", async () => {
+    const result = await onPullRequest(finished, {
+      pulls: (request) =>
+        request < 3
+          ? { 7: { error: "SOMETHING" } }
+          : pull([comment([built("HeadBuild", branchUrl)])]),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.log).toContain("Trying again");
+  });
+
+  test.concurrent.each(["main", "staging"])("fails at once on a push to %s, which has no comment", async (branch) => {
+    const result = await onPush(finished, {
+      env: { ...onDefaultBranch, GITHUB_REF: `refs/heads/${branch}` },
+    });
+    expectNoUrl(result, { atOnce: true });
+    expect(result.requests).toBe(1);
+  });
+
+  test.concurrent("never gives the default branch the URL from a comment", async () => {
+    const result = await runAction({
+      env: onDefaultBranch,
+      event: {
+        workflow_run: {
+          event: "push",
+          head_sha: "MAIN",
+          head_branch: "main",
+          pull_requests: [{ number: 7 }],
+        },
+      },
+      commits: { MAIN: finished },
+      pulls: pull([comment([built("HeadBuild", branchUrl)])]),
+    });
+    expectNoUrl(result, { atOnce: true });
+  });
+
+  test.concurrent.each([
+    [
+      "workflow_run after a pull request",
+      onDefaultBranch,
+      {
+        workflow_run: {
+          event: "pull_request",
+          head_sha: "HEAD",
+          head_branch: "feature",
+          pull_requests: [{ number: 7 }],
+        },
+      },
+    ],
+    [
+      "a comment on a pull request with SEARCH_BRANCH_NAME",
+      { ...onDefaultBranch, SEARCH_BRANCH_NAME: "feature" },
+      { issue: { number: 7, pull_request: {} } },
+    ],
+  ])("also works for %s", async (_, env, event) => {
+    const result = await runAction({
+      env,
+      event,
+      commits: { HEAD: finished, "refs/heads/feature": finished },
+      pulls: pull([comment([built("HeadBuild", branchUrl)])]),
+    });
+    expect(result.outputs.preview_url).toBe(branchUrl);
   });
 });
 

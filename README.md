@@ -2,7 +2,7 @@
 
 A GitHub Action that waits until Vercel has deployed the commit you are testing, then gives you its URL. Use it before Playwright, Cypress, Lighthouse or anything else that needs a live preview.
 
-If Vercel is connected to your GitHub repository, it usually works without a Vercel token or project ID.
+If Vercel is connected to your GitHub repository, pull requests usually need no Vercel token or project ID. Runs on pushes may need [one setting in Vercel](#new-vercel-projects).
 
 ```yaml
 name: E2E
@@ -11,6 +11,7 @@ on: pull_request
 permissions:
   contents: read
   deployments: read
+  pull-requests: read
   statuses: read
 
 jobs:
@@ -46,12 +47,22 @@ The job runs on the pull request itself, so it shows up as a normal check that y
 - It works on pull requests from forks and Dependabot, which get no access to your secrets.
 - It retries failed requests, and gives up at `max_timeout`.
 
+## New Vercel projects
+
+The action finds the URL in the deployment that Vercel posts to GitHub. Since about November 2026, new Vercel projects don't post these. On pull requests the action then reads the URL from Vercel's comment, which is why the workflow above has `pull-requests: read`.
+
+The comment has the URL of the branch, so it shows the next build once you push again. If you want the URL of the commit itself, open Git in the Vercel project settings and turn on `deployment_status` Events. You also need that setting if:
+
+- the workflow runs on pushes
+- you turned off Vercel's comments on pull requests
+- the pull request comes from your default branch, or your previews have their own domain. The action can't tell those from your live site, so it fails
+
 ## When you need a Vercel token
 
 Without a token, the action reads the commit status and the deployment that Vercel posts to GitHub. Set `vercel_token` and `vercel_project_id` to ask Vercel's API instead if:
 
 - your workflow runs `vercel deploy` itself, because those deployments are not posted to GitHub
-- the action times out and says that Vercel has not reported a URL to GitHub
+- the action says that Vercel did not post the URL to GitHub, and you can't change the setting above
 - it runs on pushes, and Vercel deploys production from a branch that is not your default branch on GitHub. Without a token, such a run can pass on the wrong deployment
 - you use `match_preview_url`, or the `branch_alias` output
 
@@ -119,7 +130,7 @@ steps:
 
 When an [Ignored Build Step](https://vercel.com/docs/project-configuration/project-settings#ignored-build-step) skips a build, Vercel marks the deployment `CANCELED`. Adding that to the ready states lets the job pass, and the `if` keeps the tests from running without a build. A build that someone cancels by hand passes the same way. If a commit gets no deployment at all, the action fails at `max_timeout`.
 
-GitHub allows the workflow token 1,000 API requests an hour per repository, and each check is one request. If you wait for many projects on every push, raise `polling_interval`.
+GitHub allows the workflow token 1,000 API requests an hour per repository, and each check is one request, or two when it reads the comment. If you wait for many projects on every push, raise `polling_interval`.
 
 ## Which commit it uses
 
@@ -147,7 +158,7 @@ One commit can have both a preview and a production deployment, and GitHub does 
 | `polling_interval` | Seconds between checks | `5` |
 | `deployment_ready_states` | Comma-separated states that pass | `READY` |
 | `deployment_error_states` | Comma-separated states that fail at once | `ERROR,CANCELED,BLOCKED` |
-| `github_token` | Token that reads deployments and commit statuses | the workflow's own token |
+| `github_token` | Token that reads deployments, commit statuses and Vercel's comment | the workflow's own token |
 
 These four are for [asking Vercel directly](#when-you-need-a-vercel-token):
 
@@ -171,7 +182,7 @@ These four are for [asking Vercel directly](#when-you-need-a-vercel-token):
 
 Vercel does not build a pull request from a fork until someone on your team authorizes it. The action then fails and says so. Authorize the build and run the job again.
 
-You may not need this action at all. Vercel can start a workflow itself through [`repository_dispatch`](https://vercel.com/docs/git/vercel-for-github#repository-dispatch-events), which costs no waiting minutes. Those runs use the workflow file on your default branch, and you report the result back to the pull request yourself. A workflow that runs on `deployment_status` already has the URL in `github.event.deployment_status.environment_url`.
+You may not need this action at all. Vercel can start a workflow itself through [`repository_dispatch`](https://vercel.com/docs/git/vercel-for-github#repository-dispatch-events), which costs no waiting minutes. Those runs use the workflow file on your default branch, and you report the result back to the pull request yourself. A workflow that runs on `deployment_status` already has the URL in `github.event.deployment_status.environment_url`. New Vercel projects have both events off. You turn them on under Git in the project settings.
 
 ## Moving from wait-for-vercel-preview
 

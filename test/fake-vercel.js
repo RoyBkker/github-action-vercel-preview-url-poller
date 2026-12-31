@@ -24,12 +24,28 @@ function matches(deployment, query) {
   );
 }
 
-// Answers as GitHub's GraphQL API does for the one query the action sends.
-function answerGraphql(commits, { variables, query }, send) {
+// Answers as GitHub's GraphQL API does for the two queries the action sends.
+function answerGraphql(commits, pulls, { variables, query }, send) {
   if (`${variables.owner}/${variables.name}` !== "octo/app") {
     return send(200, {
       data: { repository: null },
       errors: [{ type: "NOT_FOUND", message: "Could not resolve repository" }],
+    });
+  }
+  if (query.includes("pullRequest(")) {
+    const pull = pulls[variables.number];
+    return send(200, {
+      data: {
+        repository: {
+          defaultBranchRef: { name: "main" },
+          pullRequest: pull?.comments ? pull : null,
+        },
+      },
+      ...(!pull?.comments && {
+        errors: [
+          { type: pull?.error ?? "NOT_FOUND", message: "No pull request" },
+        ],
+      }),
     });
   }
   const commit = commits[variables.rev];
@@ -57,11 +73,13 @@ function answerGraphql(commits, { variables, query }, send) {
  * changes while the action waits. `respond` can take over a request.
  *
  * Passing `commits` instead runs the action without vercel_token: GitHub then
- * answers, with the statuses and deployments it has per revision.
+ * answers, with the statuses and deployments it has per revision. `pulls` has
+ * the pull requests by number, or an `error` type to answer with.
  */
 async function runAction({
   deployments,
   commits,
+  pulls = {},
   respond,
   inputs,
   env,
@@ -85,7 +103,9 @@ async function runAction({
       req.on("end", () => {
         const all =
           typeof commits === "function" ? commits(requests) : commits;
-        answerGraphql(all, JSON.parse(body), send);
+        const allPulls =
+          typeof pulls === "function" ? pulls(requests) : pulls;
+        answerGraphql(all, allPulls, JSON.parse(body), send);
       });
       return;
     }

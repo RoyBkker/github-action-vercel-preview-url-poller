@@ -17,7 +17,7 @@ inputs:
     description: "Vercel project ID. Required with vercel_token, unused without it"
     required: false
   github_token:
-    description: "Token that reads commit statuses and deployments. Only used without vercel_token"
+    description: "Token that reads commit statuses, deployments and Vercel's comment. Only used without vercel_token"
     required: false
     default: "${{ github.token }}"
   vercel_project_name:
